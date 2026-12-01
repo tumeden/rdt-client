@@ -467,18 +467,47 @@ public class TorBoxDebridClient(
         return SendSingleAttempt(HttpMethod.Get, TorrentMyListUrl, null, "torrents/mylist");
     }
 
+    public const String QueuedListUrl = "https://api.torbox.app/v1/api/queued/getqueued?type={0}&bypass_cache=true&limit=1000";
+
+    /// <summary>Raw JSON of TorBox's own queue (jobs waiting for a free slot). Single attempt, no retries.</summary>
+    public virtual Task<String> GetQueuedListJson(DownloadType type)
+    {
+        return SendSingleAttempt(HttpMethod.Get, String.Format(QueuedListUrl, type == DownloadType.Nzb ? "usenet" : "torrent"), null, "queued list");
+    }
+
     /// <summary>
-    ///     Numeric id of a job this rdt-client tracks, from one shared list request. Null when TorBox no longer has it.
-    ///     Throws when the list cannot settle it (unreadable, incomplete, or more than one match), so nothing is guessed.
+    ///     Where a job this rdt-client tracks is on TorBox: in the job list, or still in TorBox's own queue (which has its
+    ///     own ids and its own delete call). Null when TorBox has it in neither. Throws when a list cannot settle it
+    ///     (unreadable, incomplete, or more than one match), so nothing is guessed.
     /// </summary>
-    public virtual async Task<Int64?> FindTrackedJobId(Torrent torrent)
+    public virtual async Task<TorBoxJobRef?> FindTrackedJob(Torrent torrent)
+    {
+        var active = FindIn(await (torrent.Type == DownloadType.Nzb ? GetUsenetMyListJson() : GetTorrentMyListJson()), torrent, true);
+
+        if (active != null)
+        {
+            return new(torrent.Type, active.Value, false);
+        }
+
+        var queued = FindIn(await GetQueuedListJson(torrent.Type), torrent, false);
+
+        return queued == null ? null : new(torrent.Type, queued.Value, true);
+    }
+
+    private static Int64? FindIn(String json, Torrent torrent, Boolean matchNumericId)
     {
         var rdId = torrent.RdId?.Trim();
-        var json = torrent.Type == DownloadType.Nzb ? await GetUsenetMyListJson() : await GetTorrentMyListJson();
         var jobs = TorBoxCleanup.TorBoxMyListParser.Parse(json, torrent.Type) ?? throw new HttpRequestException("TorBox returned an unreadable job list");
 
-        // NZBs are tracked by hash, torrents by numeric id (older ones by hash).
-        var matches = jobs.Where(m => m != null && (String.Equals(m.Hash?.Trim(), rdId, StringComparison.OrdinalIgnoreCase) || (torrent.Type == DownloadType.Torrent && m.Id?.ToString() == rdId)))
+        // NZBs are tracked by the TorBox hash in RdId. Torrents by numeric job id (older ones by hash in RdId), and their
+        // local Hash is the info hash TorBox also reports. Queue ids are a different number space, so there only hashes count.
+        // (An NZB's local Hash is a hash of the NZB file, not TorBox's, so it is not used.)
+        var torrentHash = torrent.Type == DownloadType.Torrent ? torrent.Hash?.Trim() : null;
+
+        var matches = jobs.Where(m => m != null
+                                      && (String.Equals(m.Hash?.Trim(), rdId, StringComparison.OrdinalIgnoreCase)
+                                          || (!String.IsNullOrWhiteSpace(torrentHash) && String.Equals(m.Hash?.Trim(), torrentHash, StringComparison.OrdinalIgnoreCase))
+                                          || (matchNumericId && torrent.Type == DownloadType.Torrent && m.Id?.ToString() == rdId)))
                           .ToList();
 
         if (matches.Count == 1)
@@ -497,6 +526,29 @@ public class TorBoxDebridClient(
         }
 
         return null;
+    }
+
+    /// <summary>Deletes a job found by <see cref="FindTrackedJob" />. Single attempt, no retries.</summary>
+    public virtual async Task DeleteJob(TorBoxJobRef job)
+    {
+        if (!job.Queued)
+        {
+            await DeleteProviderJob(job.Type, job.Id);
+
+            return;
+        }
+
+        var response = await SendSingleAttempt(HttpMethod.Post,
+                                               "https://api.torbox.app/v1/api/queued/controlqueued",
+                                               $$"""{"queued_id":{{job.Id}},"operation":"delete"}""",
+                                               "queued delete");
+
+        using var document = System.Text.Json.JsonDocument.Parse(response);
+
+        if (!document.RootElement.TryGetProperty("success", out var success) || success.ValueKind != System.Text.Json.JsonValueKind.True)
+        {
+            throw new HttpRequestException("TorBox rejected the queued delete request");
+        }
     }
 
     /// <summary>
@@ -824,3 +876,6 @@ public class TorBoxDebridClient(
         logger.LogDebug(message);
     }
 }
+
+/// <summary>A job on TorBox: in the job list, or still in TorBox's own queue (different ids and delete call).</summary>
+public sealed record TorBoxJobRef(DownloadType Type, Int64 Id, Boolean Queued);

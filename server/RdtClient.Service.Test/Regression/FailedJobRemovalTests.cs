@@ -31,6 +31,8 @@ public class FailedJobRemovalTests : IAsyncLifetime
     private readonly TestSettings _settings = new();
     private readonly TorrentRunnerState _runnerState = new();
     private readonly Dictionary<Int64, (DownloadType Type, String Hash)> _torBoxJobs = [];
+    private readonly Dictionary<Int64, (DownloadType Type, String Hash)> _torBoxQueue = [];
+    private readonly List<Int64> _queuedDeleted = [];
     private readonly List<Int64> _deleted = [];
     private Int32 _lists;
     private Func<Int64, Task> _onDelete = _ => Task.CompletedTask;
@@ -85,6 +87,16 @@ public class FailedJobRemovalTests : IAsyncLifetime
         torBox.Protected().Setup<ITorBoxNetClient>("GetClient", ItExpr.IsAny<String>()).Returns(api.Object);
         torBox.Setup(m => m.GetUsenetMyListJson()).ReturnsAsync(() => watchdogJson ?? ListJson(DownloadType.Nzb));
         torBox.Setup(m => m.GetTorrentMyListJson()).ReturnsAsync(() => ListJson(DownloadType.Torrent));
+        torBox.Setup(m => m.GetQueuedListJson(It.IsAny<DownloadType>())).ReturnsAsync((DownloadType type) => QueueJson(type));
+
+        torBox.Setup(m => m.DeleteJob(It.Is<TorBoxJobRef>(j => j.Queued)))
+              .Returns((TorBoxJobRef job) =>
+              {
+                  _queuedDeleted.Add(job.Id);
+                  _torBoxQueue.Remove(job.Id);
+
+                  return Task.CompletedTask;
+              });
 
         torBox.Setup(m => m.DeleteProviderJob(It.IsAny<DownloadType>(), It.IsAny<Int64>()))
               .Returns(async (DownloadType _, Int64 id) =>
@@ -130,6 +142,13 @@ public class FailedJobRemovalTests : IAsyncLifetime
             DeleteOnError = ownValue,
             DownloadClient = RdtClient.Data.Enums.DownloadClient.Bezzad
         };
+    }
+
+    private String QueueJson(DownloadType type)
+    {
+        _lists++;
+
+        return JsonSerializer.Serialize(new { success = true, data = _torBoxQueue.Where(m => m.Value.Type == type).Select(m => new { id = m.Key, hash = m.Value.Hash, type = type == DownloadType.Nzb ? "usenet" : "torrent" }) });
     }
 
     private String ListJson(DownloadType type)
@@ -912,8 +931,13 @@ public class FailedJobRemovalTests : IAsyncLifetime
         await Seed(failed);
         _torBoxJobs.Clear();
 
+        // The first miss is not trusted: it can be a timing gap between TorBox's job list and its queue.
+        Assert.False(await RemoveFailed(failed));
+        Assert.True(await Exists(failed));
+
+        _runnerState.FailedRemovals.RetryDelay = TimeSpan.Zero; // the wait between the two looks is over
         Assert.True(await RemoveFailed(failed));
-        Assert.Equal(1, _lists);
+        Assert.Equal(4, _lists); // job list and queue, twice
         VerifyProviderDeletes(0);
     }
 

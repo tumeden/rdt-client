@@ -881,6 +881,24 @@ public class TorrentRunner(
             return;
         }
 
+        var pending = state.PendingProviderDeletes.Where(m => m.Value.NextAttemptAt <= now).OrderBy(m => m.Value.NextAttemptAt).Select(m => m.Key).FirstOrDefault();
+
+        if (pending != Guid.Empty)
+        {
+            state.NextAllowedAt = now + state.Interval;
+
+            try
+            {
+                await torrents.RetryProviderDelete(pending);
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Unable to retry a provider delete: {Message}", ex.Message);
+            }
+
+            return;
+        }
+
         var candidate = allTorrents.Where(m => Torrents.IsFailedRemovalDue(m, settings.Current, now) && state.IsAllowed(m.TorrentId, now))
                                    .OrderBy(m => m.Completed)
                                    .FirstOrDefault();

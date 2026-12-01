@@ -47,6 +47,9 @@ public class Torrents(
     /// <summary>Held while a job is added or changed, and while a failed job is cleaned up. Always taken last.</summary>
     private static readonly SemaphoreSlim OwnershipLock = new(1, 1);
 
+    /// <summary>Held while a job is added or changed, and while a removed job's provider job or files are cleaned up.</summary>
+    public static SemaphoreSlim OwnershipMutationLock => OwnershipLock;
+
     private static readonly JsonSerializerOptions JsonSerializerOptions = new()
     {
         ReferenceHandler = ReferenceHandler.IgnoreCycles
@@ -494,7 +497,24 @@ public class Torrents(
 
             await torrentData.UpdateRdId(torrent, id);
 
+            // The job was read without tracking, so the saved id is not on this object. Without it the refresh below
+            // did nothing and the job showed "Not Yet Added to Provider" until the next sync.
+            torrent.RdId = id;
+
             await UpdateTorrentClientData(torrent);
+
+            // The provider accepted it, even if it does not list it yet.
+            if (torrent.RdStatus is null or TorrentStatus.Queued)
+            {
+                torrent.RdStatus = TorrentStatus.Processing;
+
+                if (torrent.RdStatusRaw == "deleted")
+                {
+                    torrent.RdStatusRaw = null;
+                }
+
+                await torrentData.UpdateRdData(torrent);
+            }
         }
         finally
         {
@@ -695,14 +715,8 @@ public class Torrents(
         {
             Log($"Deleting RealDebrid Torrent", torrent);
 
-            try
-            {
-                await DebridClient.Delete(torrent);
-            }
-            catch
-            {
-                // ignored
-            }
+            // Failures are logged and retried later instead of being ignored.
+            await DeleteProviderJobOfDeleted(torrent);
         }
 
         if (deleteLocalFiles && !String.IsNullOrWhiteSpace(torrent.RdName))
@@ -737,6 +751,228 @@ public class Torrents(
                     }
                 }
             }
+        }
+    }
+
+    /// <summary>Why the provider job of a removed job is kept, or null when it may be deleted.</summary>
+    private String? ReasonToKeepProviderJob(Torrent torrent, IEnumerable<Torrent> listed)
+    {
+        if (torrent.ClientKind != null && torrent.ClientKind != settings.Current.Provider.Provider)
+        {
+            return $"it belongs to {torrent.ClientKind}";
+        }
+
+        return listed.Any(m => m.TorrentId != torrent.TorrentId && SharesProviderJob(m, torrent)) ? "another listed job uses it" : null;
+    }
+
+    /// <summary>
+    ///     Provider part of a normal delete (manual, Sonarr/Radarr, finished action, retry). Errors are no longer
+    ///     ignored: they are logged and the delete is tried again later by <see cref="RetryProviderDelete" />.
+    /// </summary>
+    private async Task DeleteProviderJobOfDeleted(Torrent torrent)
+    {
+        var state = runnerState.FailedRemovals;
+        var now = DateTimeOffset.UtcNow;
+
+        // Same locks and order as submission and sync (provider, then ownership), so no job can be added, submitted or
+        // synced onto this provider job between the ownership check and the delete. Callers must not hold either.
+        await RealDebridUpdateLock.WaitAsync();
+
+        try
+        {
+            var keep = ReasonToKeepProviderJob(torrent, await torrentData.Get());
+
+            if (keep != null)
+            {
+                logger.LogInformation("Provider job kept, {Reason} {Torrent}", keep, torrent.ToLog());
+
+                return;
+            }
+
+            TorBoxJobRef? job = null;
+
+            if (DebridClient is TorBoxDebridClient lookup)
+            {
+                job = await lookup.FindTrackedJob(torrent);
+
+                if (job == null)
+                {
+                    logger.LogInformation("Provider does not list the job right now, checking again later {Torrent}", torrent.ToLog());
+                    state.PendingProviderDeletes[torrent.TorrentId] = new(torrent, 0, now + state.RetryDelay, now);
+
+                    return;
+                }
+            }
+
+            await OwnershipLock.WaitAsync();
+
+            try
+            {
+                keep = ReasonToKeepProviderJob(torrent, await torrentData.Get());
+
+                if (keep != null)
+                {
+                    logger.LogInformation("Provider job kept, {Reason} {Torrent}", keep, torrent.ToLog());
+
+                    return;
+                }
+
+                if (DebridClient is TorBoxDebridClient torBox)
+                {
+                    await torBox.DeleteJob(job!);
+                }
+                else
+                {
+                    await DebridClient.Delete(torrent);
+                }
+            }
+            finally
+            {
+                OwnershipLock.Release();
+            }
+        }
+        catch (RateLimitException ex)
+        {
+            logger.LogWarning("Provider job not deleted yet, rate limited for {RetryAfter}; trying again later {Torrent}", ex.RetryAfter, torrent.ToLog());
+            state.PendingProviderDeletes[torrent.TorrentId] = new(torrent, 0, now + ex.RetryAfter, null);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning("Provider job not deleted: {Message}; trying again later {Torrent}", ex.Message, torrent.ToLog());
+            state.PendingProviderDeletes[torrent.TorrentId] = new(torrent, 1, now + state.RetryDelay, null);
+        }
+        finally
+        {
+            RealDebridUpdateLock.Release();
+        }
+    }
+
+    /// <summary>Tries one provider delete again that failed earlier. Ownership is checked again first.</summary>
+    public virtual async Task RetryProviderDelete(Guid torrentId)
+    {
+        var state = runnerState.FailedRemovals;
+
+        await TorrentResetLock.WaitAsync();
+
+        try
+        {
+            await RealDebridUpdateLock.WaitAsync();
+
+            try
+            {
+                if (!state.PendingProviderDeletes.TryGetValue(torrentId, out var pending))
+                {
+                    return;
+                }
+
+                var torrent = pending.Torrent;
+                var now = DateTimeOffset.UtcNow;
+
+                try
+                {
+                    var keep = ReasonToKeepProviderJob(torrent, await torrentData.Get());
+
+                    if (keep != null)
+                    {
+                        state.PendingProviderDeletes.TryRemove(torrentId, out _);
+                        logger.LogInformation("Provider job kept, {Reason} {Torrent}", keep, torrent.ToLog());
+
+                        return;
+                    }
+
+                    // TorBox: look it up first, so adding jobs is only held up by the delete itself.
+                    TorBoxJobRef? job = null;
+
+                    if (DebridClient is TorBoxDebridClient lookup)
+                    {
+                        job = await lookup.FindTrackedJob(torrent);
+
+                        if (job == null)
+                        {
+                            if (pending.MissingSince != null && now - pending.MissingSince >= state.RetryDelay)
+                            {
+                                state.PendingProviderDeletes.TryRemove(torrentId, out _);
+                                logger.LogInformation("Provider job of a removed job is gone at the provider {Torrent}", torrent.ToLog());
+                            }
+                            else
+                            {
+                                state.PendingProviderDeletes[torrentId] = pending with { NextAttemptAt = now + state.RetryDelay, MissingSince = pending.MissingSince ?? now };
+                            }
+
+                            return;
+                        }
+
+                        // Found again: an earlier miss no longer counts, even if the delete below fails.
+                        pending = pending with { MissingSince = null };
+                        state.PendingProviderDeletes[torrentId] = pending;
+                    }
+
+                    await OwnershipLock.WaitAsync();
+
+                    try
+                    {
+                        keep = ReasonToKeepProviderJob(torrent, await torrentData.Get());
+
+                        if (keep != null)
+                        {
+                            state.PendingProviderDeletes.TryRemove(torrentId, out _);
+                            logger.LogInformation("Provider job kept, {Reason} {Torrent}", keep, torrent.ToLog());
+
+                            return;
+                        }
+
+                        if (DebridClient is TorBoxDebridClient torBox)
+                        {
+                            await torBox.DeleteJob(job!);
+                        }
+                        else
+                        {
+                            await DebridClient.Delete(torrent);
+                        }
+                    }
+                    finally
+                    {
+                        OwnershipLock.Release();
+                    }
+
+                    state.PendingProviderDeletes.TryRemove(torrentId, out _);
+                    logger.LogInformation("Provider job of a removed job deleted on a later attempt {Torrent}", torrent.ToLog());
+                }
+                catch (RateLimitException ex)
+                {
+                    state.NextAllowedAt = now + ex.RetryAfter;
+                    state.PendingProviderDeletes[torrentId] = pending with { NextAttemptAt = now + ex.RetryAfter };
+                    logger.LogWarning("Provider job not deleted yet, rate limited for {RetryAfter} {Torrent}", ex.RetryAfter, torrent.ToLog());
+                }
+                catch (Exception ex)
+                {
+                    var attempts = pending.Attempts + 1;
+
+                    if (attempts >= FailedJobRemovalState.MaxProviderDeleteAttempts)
+                    {
+                        state.PendingProviderDeletes.TryRemove(torrentId, out _);
+                        logger.LogError("Provider job {RdId} could not be deleted after {Attempts} attempts and may be left at the provider: {Message} {Torrent}",
+                                        torrent.RdId,
+                                        attempts,
+                                        ex.Message,
+                                        torrent.ToLog());
+
+                        return;
+                    }
+
+                    state.PendingProviderDeletes[torrentId] = pending with { Attempts = attempts, NextAttemptAt = now + state.Backoff(attempts) };
+                    state.NextAllowedAt = now + state.RetryDelay;
+                    logger.LogWarning("Provider job not deleted (attempt {Attempt}): {Message} {Torrent}", attempts, ex.Message, torrent.ToLog());
+                }
+            }
+            finally
+            {
+                RealDebridUpdateLock.Release();
+            }
+        }
+        finally
+        {
+            TorrentResetLock.Release();
         }
     }
 
@@ -791,12 +1027,28 @@ public class Torrents(
             return false;
         }
 
-        // TorBox: look the job up first (one read-only request), so adding jobs is only held up by the delete itself.
-        Int64? torBoxId = null;
+        // TorBox: look the job up first (read-only), so adding jobs is only held up by the delete itself.
+        TorBoxJobRef? torBoxJob = null;
+        var lookedUp = false;
 
         if (HasDeletableProviderJob(torrent, await torrentData.Get()) && DebridClient is TorBoxDebridClient lookup)
         {
-            torBoxId = await lookup.FindTrackedJobId(torrent);
+            torBoxJob = await lookup.FindTrackedJob(torrent);
+            lookedUp = true;
+
+            if (torBoxJob == null && !runnerState.FailedRemovals.ConfirmMissing(torrentId, DateTimeOffset.UtcNow))
+            {
+                // One missing listing can be a timing gap between TorBox's lists. Look again later before giving up on it.
+                logger.LogInformation("TorBox does not list the job of a failed job, checking again later {Torrent}", torrent.ToLog());
+
+                return false;
+            }
+
+            if (torBoxJob != null)
+            {
+                // Found again: an earlier miss no longer counts, even if the delete below fails.
+                runnerState.FailedRemovals.ClearMissing(torrentId);
+            }
         }
 
         await OwnershipLock.WaitAsync();
@@ -817,9 +1069,17 @@ public class Torrents(
             {
                 if (DebridClient is TorBoxDebridClient torBox)
                 {
-                    if (torBoxId != null)
+                    if (torBoxJob != null)
                     {
-                        await torBox.DeleteProviderJob(current.Type, torBoxId.Value);
+                        await torBox.DeleteJob(torBoxJob);
+                    }
+                    else if (!lookedUp)
+                    {
+                        // Another job used this provider job at the first check, so it was not looked up. That job is gone
+                        // now: do not remove anything without a lookup. The next attempt looks it up.
+                        logger.LogInformation("Provider job of a failed job became deletable during cleanup, trying again later {Torrent}", current.ToLog());
+
+                        return false;
                     }
                 }
                 else
@@ -848,6 +1108,8 @@ public class Torrents(
 
                 return false;
             }
+
+            runnerState.FailedRemovals.ClearMissing(torrentId);
 
             logger.LogInformation("Removed failed job: {Error} {Torrent}", current.Error, current.ToLog());
 
@@ -1182,7 +1444,7 @@ public class Torrents(
             {
                 var rdTorrent = torrent.RdId != null && providerTorrentsById.TryGetValue(torrent.RdId, out var providerTorrent) ? providerTorrent : null;
 
-                if (rdTorrent == null && settings.Current.Provider.AutoDelete && torrent.RdStatus != TorrentStatus.Queued && torrent.RdStatus != TorrentStatus.Finished)
+                if (rdTorrent == null && settings.Current.Provider.AutoDelete && torrent.RdAdded != null && torrent.RdStatus != TorrentStatus.Queued && torrent.RdStatus != TorrentStatus.Finished)
                 {
                     await Delete(torrent.TorrentId, true, false, true);
                 }
