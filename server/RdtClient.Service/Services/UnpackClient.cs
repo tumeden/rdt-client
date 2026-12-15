@@ -3,8 +3,7 @@ using RdtClient.Data.Models.Data;
 using RdtClient.Service.Helpers;
 using RdtClient.Service.Services.DebridClients;
 using SharpCompress.Archives;
-using SharpCompress.Archives.Rar;
-using SharpCompress.Archives.Zip;
+using SharpCompress.Common;
 
 namespace RdtClient.Service.Services;
 
@@ -78,7 +77,7 @@ public class UnpackClient(Download download, String destinationPath)
 
             if (extractPathTemp != null)
             {
-                Extract(filePath, extractPathTemp, cancellationToken);
+                await Extract(filePath, extractPathTemp, cancellationToken);
 
                 await FileHelper.Delete(filePath);
 
@@ -90,7 +89,7 @@ public class UnpackClient(Download download, String destinationPath)
 
                     if (File.Exists(mainRarFile))
                     {
-                        Extract(mainRarFile, extractPath, cancellationToken);
+                        await Extract(mainRarFile, extractPath, cancellationToken);
                     }
 
                     await FileHelper.DeleteDirectory(extractPathTemp);
@@ -98,7 +97,7 @@ public class UnpackClient(Download download, String destinationPath)
             }
             else
             {
-                Extract(filePath, extractPath, cancellationToken);
+                await Extract(filePath, extractPath, cancellationToken);
 
                 await FileHelper.Delete(filePath);
             }
@@ -122,56 +121,53 @@ public class UnpackClient(Download download, String destinationPath)
     {
         await using Stream stream = File.OpenRead(filePath);
 
-        var extension = Path.GetExtension(filePath);
+        using var archive = ArchiveFactory.OpenArchive(stream);
 
-        IArchive archive;
-
-        if (extension == ".zip")
-        {
-            archive = ZipArchive.Open(stream);
-        }
-        else
-        {
-            archive = RarArchive.Open(stream);
-        }
-
-        var entries = archive.Entries
-                             .Where(entry => !entry.IsDirectory)
-                             .Select(m => m.Key!)
-                             .ToList();
-
-        archive.Dispose();
-
-        return entries;
+        return archive.Entries
+                      .Where(entry => !entry.IsDirectory)
+                      .Select(m => m.Key!)
+                      .ToList();
     }
 
-    private void Extract(String filePath, String extractPath, CancellationToken cancellationToken)
+    internal static async Task WriteArchive(String filePath, String extractPath, ExtractionOptions options,
+                                            IProgress<ProgressReport> progress, CancellationToken cancellationToken)
     {
-        var parts = ArchiveFactory.GetFileParts(filePath);
+        var parts = ArchiveFactory.GetFileParts(filePath).Select(m => new FileInfo(m)).ToList();
+        await using var archive = await ArchiveFactory.OpenAsyncArchive(parts, cancellationToken: cancellationToken);
+        await WriteArchive(archive, extractPath, options, progress, cancellationToken);
+    }
 
-        var fi = parts.Select(m => new FileInfo(m));
+    internal static async Task WriteArchive(IAsyncArchive archive, String extractPath, ExtractionOptions options,
+                                            IProgress<ProgressReport> progress, CancellationToken cancellationToken)
+    {
+        // Cancellation is enforced by the extraction I/O, independently of throttled display progress.
+        await archive.WriteToDirectoryAsync(extractPath, options, progress, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+    }
 
-        var extension = Path.GetExtension(filePath);
+    private async Task Extract(String filePath, String extractPath, CancellationToken cancellationToken)
+    {
+        var parts = ArchiveFactory.GetFileParts(filePath).Select(m => new FileInfo(m)).ToList();
 
-        IArchive archive;
-
-        if (extension == ".zip")
+        Int64 totalBytes;
+        using (var archive = ArchiveFactory.OpenArchive(parts))
         {
-            archive = ZipArchive.Open(fi);
+            totalBytes = archive.Entries.Where(m => !m.IsDirectory).Sum(m => m.Size);
         }
-        else
+
+        var tracker = new ExtractionProgressTracker(totalBytes);
+
+        tracker.Changed += percentage => Progess = percentage;
+
+        var options = new ExtractionOptions
         {
-            archive = RarArchive.Open(fi);
-        }
+            ExtractFullPath = true,
+            Overwrite = true
+        };
 
-        archive.ExtractToDirectory(extractPath,
-                                   d =>
-                                   {
-                                       Progess = (Int32) Math.Round(d);
-                                   },
-                                   cancellationToken);
+        await WriteArchive(filePath, extractPath, options, tracker, cancellationToken);
 
-        archive.Dispose();
+        tracker.Complete();
 
         GC.Collect();
     }
