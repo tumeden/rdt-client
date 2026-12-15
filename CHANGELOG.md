@@ -6,6 +6,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Fixed
+- Resolve frontend runtime and build-tool dependency security advisories with compatible package updates.
 - Honor cancellation during archive extraction independently of displayed progress, including unknown archive totals.
 
 ## [2.0.144] - 2026-12-10
