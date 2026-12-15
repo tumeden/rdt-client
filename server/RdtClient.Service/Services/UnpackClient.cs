@@ -77,7 +77,7 @@ public class UnpackClient(Download download, String destinationPath)
 
             if (extractPathTemp != null)
             {
-                Extract(filePath, extractPathTemp, cancellationToken);
+                await Extract(filePath, extractPathTemp, cancellationToken);
 
                 await FileHelper.Delete(filePath);
 
@@ -89,7 +89,7 @@ public class UnpackClient(Download download, String destinationPath)
 
                     if (File.Exists(mainRarFile))
                     {
-                        Extract(mainRarFile, extractPath, cancellationToken);
+                        await Extract(mainRarFile, extractPath, cancellationToken);
                     }
 
                     await FileHelper.DeleteDirectory(extractPathTemp);
@@ -97,7 +97,7 @@ public class UnpackClient(Download download, String destinationPath)
             }
             else
             {
-                Extract(filePath, extractPath, cancellationToken);
+                await Extract(filePath, extractPath, cancellationToken);
 
                 await FileHelper.Delete(filePath);
             }
@@ -129,34 +129,45 @@ public class UnpackClient(Download download, String destinationPath)
                       .ToList();
     }
 
-    private void Extract(String filePath, String extractPath, CancellationToken cancellationToken)
+    internal static async Task WriteArchive(String filePath, String extractPath, ExtractionOptions options,
+                                            IProgress<ProgressReport> progress, CancellationToken cancellationToken)
+    {
+        var parts = ArchiveFactory.GetFileParts(filePath).Select(m => new FileInfo(m)).ToList();
+        await using var archive = await ArchiveFactory.OpenAsyncArchive(parts, cancellationToken: cancellationToken);
+        await WriteArchive(archive, extractPath, options, progress, cancellationToken);
+    }
+
+    internal static async Task WriteArchive(IAsyncArchive archive, String extractPath, ExtractionOptions options,
+                                            IProgress<ProgressReport> progress, CancellationToken cancellationToken)
+    {
+        // Cancellation is enforced by the extraction I/O, independently of throttled display progress.
+        await archive.WriteToDirectoryAsync(extractPath, options, progress, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+    }
+
+    private async Task Extract(String filePath, String extractPath, CancellationToken cancellationToken)
     {
         var parts = ArchiveFactory.GetFileParts(filePath).Select(m => new FileInfo(m)).ToList();
 
+        Int64 totalBytes;
         using (var archive = ArchiveFactory.OpenArchive(parts))
         {
-            var totalBytes = archive.Entries.Where(m => !m.IsDirectory).Sum(m => m.Size);
-
-            var tracker = new ExtractionProgressTracker(totalBytes);
-
-            tracker.Changed += percentage =>
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                Progess = percentage;
-            };
-
-            var options = new ExtractionOptions
-            {
-                ExtractFullPath = true,
-                Overwrite = true
-            };
-
-            cancellationToken.ThrowIfCancellationRequested();
-
-            archive.WriteToDirectory(extractPath, options, tracker);
-
-            tracker.Complete();
+            totalBytes = archive.Entries.Where(m => !m.IsDirectory).Sum(m => m.Size);
         }
+
+        var tracker = new ExtractionProgressTracker(totalBytes);
+
+        tracker.Changed += percentage => Progess = percentage;
+
+        var options = new ExtractionOptions
+        {
+            ExtractFullPath = true,
+            Overwrite = true
+        };
+
+        await WriteArchive(filePath, extractPath, options, tracker, cancellationToken);
+
+        tracker.Complete();
 
         GC.Collect();
     }

@@ -1,6 +1,9 @@
 using System.IO.Compression;
 using RdtClient.Data.Enums;
 using RdtClient.Data.Models.Data;
+using RdtClient.Service.Helpers;
+using SharpCompress.Archives;
+using SharpCompress.Common;
 using RdtClient.Service.Services;
 
 namespace RdtClient.Service.Test.Services;
@@ -253,6 +256,107 @@ public class UnpackClientTest : IDisposable
     public void Constructor_DownloadWithoutTorrent_Throws()
     {
         Assert.ThrowsAny<Exception>(() => new UnpackClient(new(), _root));
+    }
+
+    private sealed class InlineProgress(Action<ProgressReport> report) : IProgress<ProgressReport>
+    {
+        public void Report(ProgressReport value) => report(value);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WriteArchive_CancelDuringExtraction_StopsWithoutWaitingForDisplayedProgress(Boolean unknownTotal)
+    {
+        const Int32 size = 4 * 1024 * 1024;
+        var zipPath = CreateZip("cancel.zip", ("prefix.bin", RandomBytes(100)), ("later.bin", RandomBytes(size)));
+        var extractPath = Path.Combine(_root, "cancelled");
+        Directory.CreateDirectory(extractPath);
+        using var cancellation = new CancellationTokenSource();
+        // The small first entry and the next entry begin within the same integer percentage.
+        var tracker = new ExtractionProgressTracker(unknownTotal ? 0 : size + 100L);
+        tracker.Changed += _ => cancellation.Token.ThrowIfCancellationRequested();
+        var reports = 0;
+        Int64 bytesAtCancellation = 0;
+        var progress = new InlineProgress(value =>
+        {
+            tracker.Report(value);
+            if (++reports == 1)
+            {
+                Assert.Equal(0, tracker.Percentage);
+                Assert.InRange(value.BytesTransferred, 1, size - 1);
+                bytesAtCancellation = value.BytesTransferred;
+                cancellation.Cancel();
+            }
+        });
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => UnpackClient.WriteArchive(zipPath, extractPath,
+            new ExtractionOptions { ExtractFullPath = true, Overwrite = true }, progress, cancellation.Token));
+
+        Assert.True(cancellation.IsCancellationRequested);
+        Assert.Equal(0, tracker.Percentage);
+        // Cancellation must stop real archive writes, not just throw after all entries are extracted.
+        var output = new FileInfo(Path.Combine(extractPath, "prefix.bin"));
+        Assert.True(output.Exists);
+        Assert.InRange(output.Length, 0, bytesAtCancellation);
+        Assert.False(File.Exists(Path.Combine(extractPath, "later.bin")));
+        Assert.True(File.Exists(zipPath));
+        var length = output.Length;
+        await Task.Delay(50);
+        output.Refresh();
+        Assert.Equal(length, output.Length);
+    }
+
+    private sealed class CancellingReadStream(Byte[] bytes, CancellationTokenSource cancellation) : MemoryStream(bytes)
+    {
+        public Boolean Armed { get; set; }
+        public Int64 ExtractionBytesRead { get; private set; }
+
+        public override async ValueTask<Int32> ReadAsync(Memory<Byte> buffer, CancellationToken cancellationToken = default)
+        {
+            var read = await base.ReadAsync(buffer, cancellationToken);
+            if (Armed)
+            {
+                ExtractionBytesRead += read;
+                if (ExtractionBytesRead >= 64 * 1024)
+                {
+                    cancellation.Cancel();
+                }
+            }
+            return read;
+        }
+    }
+
+    [Fact]
+    public async Task WriteArchive_CancelInsideSingleEntry_StopsBeforeEntryCompletes()
+    {
+        const Int32 size = 4 * 1024 * 1024;
+        var zipPath = CreateZip("single-cancel.zip", ("large.bin", RandomBytes(size)));
+        var extractPath = Path.Combine(_root, "single-cancelled");
+        Directory.CreateDirectory(extractPath);
+        using var cancellation = new CancellationTokenSource();
+        await using var stream = new CancellingReadStream(await File.ReadAllBytesAsync(zipPath), cancellation);
+        await using var archive = await ArchiveFactory.OpenAsyncArchive(stream);
+        // Finish metadata discovery before arming cancellation on actual payload reads.
+        await archive.TotalUncompressedSizeAsync();
+        stream.Armed = true;
+        var reports = 0;
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => UnpackClient.WriteArchive(archive, extractPath,
+            new ExtractionOptions { ExtractFullPath = true, Overwrite = true },
+            new InlineProgress(_ => reports++), cancellation.Token));
+
+        Assert.True(cancellation.IsCancellationRequested);
+        Assert.InRange(stream.ExtractionBytesRead, 64 * 1024, size - 1);
+        Assert.Equal(0, reports); // No display/progress callback has fired for this entry yet.
+        var output = new FileInfo(Path.Combine(extractPath, "large.bin"));
+        Assert.True(output.Exists);
+        Assert.InRange(output.Length, 0, size - 1);
+        var length = output.Length;
+        await Task.Delay(50);
+        output.Refresh();
+        Assert.Equal(length, output.Length);
+        Assert.True(File.Exists(zipPath));
     }
 
     [Fact]
