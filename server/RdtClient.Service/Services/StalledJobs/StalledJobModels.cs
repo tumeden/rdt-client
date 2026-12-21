@@ -36,6 +36,9 @@ public sealed class StalledJobState
 
     public Int32 ConsecutiveFailures { get; set; }
 
+    public String? MissingProviderContext { get; set; }
+    public Dictionary<String, StalledJobObservation> MissingObservations { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>Keyed by local TorrentId.</summary>
     public Dictionary<String, StalledJobObservation> Observations { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
@@ -53,7 +56,18 @@ public sealed class StalledJobObservation
     public DateTimeOffset? ProviderUpdatedAt { get; set; }
 }
 
-public sealed record StallDecision(Guid TorrentId, String RdId, String Reason, StalledJobObservation Observation);
+public sealed record StallDecision(Guid TorrentId, String RdId, String Reason, StalledJobObservation Observation, Boolean IsMissing = false);
+
+/// <summary>Completeness is separate from per-record processing-stall evidence. Plain lists never prove absence.</summary>
+public sealed class ProviderUsenetSnapshot(IEnumerable<ProviderUsenetJob?> jobs, Boolean isComplete) : IReadOnlyList<ProviderUsenetJob?>
+{
+    private readonly ProviderUsenetJob?[] _jobs = jobs.ToArray();
+    public Boolean IsComplete { get; } = isComplete;
+    public Int32 Count => _jobs.Length;
+    public ProviderUsenetJob? this[Int32 index] => _jobs[index];
+    public IEnumerator<ProviderUsenetJob?> GetEnumerator() => ((IEnumerable<ProviderUsenetJob?>)_jobs).GetEnumerator();
+    System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+}
 
 public sealed record StalledJobEvaluation(StalledJobState State, IReadOnlyList<StallDecision> ToFail, StalledJobEvaluationStats Stats);
 

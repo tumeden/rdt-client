@@ -59,6 +59,7 @@ public class StalledJobStateStore(ILogger<StalledJobStateStore> logger, AppSetti
                 }
 
                 state.Observations = new(state.Observations ?? new(), StringComparer.OrdinalIgnoreCase);
+                state.MissingObservations = new(state.MissingObservations ?? new(), StringComparer.OrdinalIgnoreCase);
 
                 return state;
             }

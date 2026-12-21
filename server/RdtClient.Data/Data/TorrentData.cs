@@ -89,6 +89,7 @@ public class TorrentData(DataContext dataContext, ILogger<TorrentData>? logger =
             ExcludeRegex = torrent.ExcludeRegex,
             DownloadManualFiles = torrent.DownloadManualFiles,
             DownloadClient = downloadClient,
+            LocalPathOptions = torrent.LocalPathOptions,
             Type = downloadType,
             IsFile = isFile,
             Priority = torrent.Priority,
@@ -113,6 +114,29 @@ public class TorrentData(DataContext dataContext, ILogger<TorrentData>? logger =
         return newTorrent;
     }
 
+    public async Task UpdateLocalPathPlan(Guid torrentId, String plan)
+    {
+        var torrent = await dataContext.Torrents.FirstOrDefaultAsync(m => m.TorrentId == torrentId)
+                      ?? throw new InvalidOperationException("Cannot assign a local path to a deleted torrent.");
+
+        torrent.LocalPathPlan = plan;
+        await dataContext.SaveChangesAsync();
+    }
+
+    public async Task UseLegacyLocalPaths(Guid torrentId)
+    {
+        var torrent = await dataContext.Torrents.FirstOrDefaultAsync(m => m.TorrentId == torrentId)
+                      ?? throw new InvalidOperationException("Cannot update a deleted torrent.");
+
+        if (torrent.LocalPathPlan != null)
+        {
+            throw new InvalidOperationException("An assigned local path cannot be discarded.");
+        }
+
+        torrent.LocalPathOptions = 0;
+        await dataContext.SaveChangesAsync();
+    }
+
     public async Task UpdateRdData(Torrent torrent)
     {
         var dbTorrent = await dataContext.Torrents.FirstOrDefaultAsync(m => m.TorrentId == torrent.TorrentId);
@@ -135,6 +159,7 @@ public class TorrentData(DataContext dataContext, ILogger<TorrentData>? logger =
         dbTorrent.RdSpeed = torrent.RdSpeed;
         dbTorrent.RdSeeders = torrent.RdSeeders;
         dbTorrent.RdFiles = torrent.RdFiles;
+        dbTorrent.ClientKind = torrent.ClientKind;
 
         await dataContext.SaveChangesAsync();
     }
@@ -222,7 +247,9 @@ public class TorrentData(DataContext dataContext, ILogger<TorrentData>? logger =
             }
         }
 
-        if (!String.IsNullOrWhiteSpace(error) && retry)
+        // A direct download re-added by a retry waits for links that nothing sends again (the indexer bridge only sends
+        // them on grab), and its parts already went through every mirror. Fail it right away so the *arr can move on.
+        if (!String.IsNullOrWhiteSpace(error) && retry && dbTorrent.Type != DownloadType.Ddl)
         {
             if (dbTorrent.RetryCount < dbTorrent.TorrentRetryAttempts)
             {
@@ -258,6 +285,48 @@ public class TorrentData(DataContext dataContext, ILogger<TorrentData>? logger =
         return rows == 1;
     }
 
+    public async Task<Boolean> TryMarkMissingSubmissionFailed(Torrent expected, String error, DateTimeOffset completed)
+    {
+        if (String.IsNullOrWhiteSpace(expected.RdId)
+            || expected.RdStatus is not (TorrentStatus.Processing or TorrentStatus.Downloading)
+            || expected.ClientKind is not (null or Provider.TorBox))
+        {
+            return false;
+        }
+
+        // The same safe terminal state as processing-stall expiry. Unlike that path, RdAdded may be null.
+        // Compare the exact observed local provider fields as well as all terminal/activity guards in ONE UPDATE.
+        var rows = await dataContext.Torrents
+                                    .Where(m => m.TorrentId == expected.TorrentId
+                                                && m.RdId == expected.RdId
+                                                && m.ClientKind == expected.ClientKind
+                                                && m.RdStatus == expected.RdStatus
+                                                && m.RdStatusRaw == expected.RdStatusRaw
+                                                && m.RdAdded == expected.RdAdded
+                                                && m.RdProgress == expected.RdProgress
+                                                && m.RdSize == expected.RdSize
+                                                && m.RdName == expected.RdName
+                                                && m.RdHost == expected.RdHost
+                                                && m.RdSplit == expected.RdSplit
+                                                && m.RdSeeders == expected.RdSeeders
+                                                && m.RdSpeed == expected.RdSpeed
+                                                && (m.RdSpeed == null || m.RdSpeed <= 0)
+                                                && m.RdEnded == null
+                                                && m.FilesSelected == null
+                                                && m.RdFiles == expected.RdFiles
+                                                && (m.RdFiles == null || m.RdFiles.Trim() == "" || m.RdFiles == "[]")
+                                                && m.RetryCount == expected.RetryCount
+                                                && m.Type == DownloadType.Nzb
+                                                && m.Completed == null
+                                                && m.Error == null
+                                                && m.Retry == null
+                                                && !dataContext.Downloads.Any(d => d.TorrentId == expected.TorrentId))
+                                    .ExecuteUpdateAsync(s => s.SetProperty(m => m.Completed, completed)
+                                                              .SetProperty(m => m.Error, error)
+                                                              .SetProperty(m => m.RetryCount, m => m.TorrentRetryAttempts));
+        return rows == 1;
+    }
+
     public async Task UpdateFilesSelected(Guid torrentId, DateTimeOffset datetime)
     {
         var dbTorrent = await dataContext.Torrents.FirstOrDefaultAsync(m => m.TorrentId == torrentId);
@@ -268,6 +337,20 @@ public class TorrentData(DataContext dataContext, ILogger<TorrentData>? logger =
         }
 
         dbTorrent.FilesSelected = datetime;
+
+        await dataContext.SaveChangesAsync();
+    }
+
+    public async Task UpdateDdlFallbackLinks(Guid torrentId, String? links)
+    {
+        var dbTorrent = await dataContext.Torrents.FirstOrDefaultAsync(m => m.TorrentId == torrentId);
+
+        if (dbTorrent == null)
+        {
+            return;
+        }
+
+        dbTorrent.DdlFallbackLinks = links;
 
         await dataContext.SaveChangesAsync();
     }

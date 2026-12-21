@@ -39,6 +39,7 @@ public class TorBoxStalledSlotStarvationTests : IAsyncLifetime
     // Raw usenet/mylist payload served by the stubbed TorBoxDebridClient.GetUsenetMyListJson().
     private String _myListJson = """{"success":true,"data":[]}""";
     private Int32 _myListCalls;
+    private Int32 _queuedCalls;
 
     private static String MyListJson(params (String hash, String state, Double progress, Boolean active, Boolean present, Boolean finished, DateTimeOffset updatedAt)[] jobs)
     {
@@ -116,6 +117,12 @@ public class TorBoxStalledSlotStarvationTests : IAsyncLifetime
             return _myListJson;
         });
 
+        client.Setup(m => m.GetQueuedListJson(DownloadType.Nzb)).ReturnsAsync(() =>
+        {
+            _queuedCalls++;
+            return """{"success":true,"data":[]}""";
+        });
+
         return client.Object;
     }
 
@@ -143,7 +150,7 @@ public class TorBoxStalledSlotStarvationTests : IAsyncLifetime
         var runner = new TorrentRunner(Mock.Of<ILogger<TorrentRunner>>(),
                                        torrents,
                                        new(null!),
-                                       new(null!, torrents),
+                                       new(null!, torrents, Mock.Of<IPremiumizeProgressTracker>()),
                                        Mock.Of<IHttpClientFactory>(),
                                        new RateLimitCoordinator(),
                                        _settings,
@@ -237,16 +244,26 @@ public class TorBoxStalledSlotStarvationTests : IAsyncLifetime
         return (await new TorrentData(context).GetById(id))!;
     }
 
-    [Fact]
-    public async Task WatchdogFailure_ReleasesSlot_AndQueuedJobAdvances_WithoutDeletionOrRetry()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WatchdogFailure_ReleasesSlot_AndQueuedJobAdvances_WithoutDeletionOrRetry(Boolean missing)
     {
         var (stuckId, queuedId) = await SeedIncidentShape();
+        if (missing)
+        {
+            await using var seed = CreateContext();
+            var job = await seed.Torrents.SingleAsync(m => m.TorrentId == stuckId);
+            job.RdAdded = null;
+            job.RdStatus = TorrentStatus.Processing;
+            await seed.SaveChangesAsync();
+        }
         var store = new InMemoryStateStore();
         var (runner, torrents, watchdog, _, context) = Create(store);
 
         await using var _ = context;
 
-        _myListJson = MyListJson((StuckHash, "processing", 1.0, false, false, true, DateTimeOffset.UtcNow.AddDays(-3)));
+        _myListJson = missing ? """{"success":true,"data":[]}""" : MyListJson((StuckHash, "processing", 1.0, false, false, true, DateTimeOffset.UtcNow.AddDays(-3)));
 
         _usenetApi.Setup(m => m.AddLinkAsync("https://nzb.invalid/synthetic-queued.nzb", It.IsAny<Int32>(), It.IsAny<String?>(), It.IsAny<String?>(), It.IsAny<Boolean>(), It.IsAny<CancellationToken>()))
                   .ReturnsAsync(new Response<UsenetAddResult> { Data = new() { Hash = NewHash } });
@@ -265,6 +282,12 @@ public class TorBoxStalledSlotStarvationTests : IAsyncLifetime
         Assert.Null((await Reload(stuckId)).Completed);
 
         // 3. One hour later the unchanged, days-old provider record is confirmed and the job is failed.
+        // Missing jobs require six hours of our own successful observations, never their Added age.
+        for (var hour = 1; hour < (missing ? 6 : 1); hour++)
+        {
+            _clock.Advance(TimeSpan.FromHours(1));
+            Assert.Empty((await watchdog.RunOnce()).Failed);
+        }
         _clock.Advance(TimeSpan.FromHours(1));
         var result = await watchdog.RunOnce();
         Assert.Equal([stuckId], result.Failed);
@@ -274,10 +297,11 @@ public class TorBoxStalledSlotStarvationTests : IAsyncLifetime
         Assert.StartsWith("Stalled at TorBox", failed.Error);
         Assert.Equal(failed.TorrentRetryAttempts, failed.RetryCount);
         Assert.Null(failed.Retry);
-        Assert.Equal(TorrentStatus.Downloading, failed.RdStatus); // still active-looking, like the incident
+        Assert.Equal(missing ? TorrentStatus.Processing : TorrentStatus.Downloading, failed.RdStatus);
 
         // Exactly one shared snapshot request per run, no per-job provider lookups by the watchdog.
-        Assert.Equal(2, _myListCalls);
+        Assert.Equal(missing ? 7 : 2, _myListCalls);
+        Assert.Equal(missing ? 7 : 0, _queuedCalls);
         _usenetApi.Verify(m => m.GetHashInfoAsync(StuckHash, It.IsAny<Boolean>(), It.IsAny<Int32>(), It.IsAny<CancellationToken>()), Times.Never);
 
         // 4. Real scheduler: the failed job no longer occupies the slot, the queued job is submitted.

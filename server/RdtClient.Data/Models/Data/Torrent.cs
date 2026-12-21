@@ -29,6 +29,10 @@ public class Torrent
     public String? DownloadManualFiles { get; set; }
     public DownloadClient DownloadClient { get; set; }
 
+    // Snapshotted for new jobs only. Zero/null preserve the legacy layout.
+    public Int32 LocalPathOptions { get; set; }
+    public String? LocalPathPlan { get; set; }
+
     public DateTimeOffset Added { get; set; }
     public DateTimeOffset? FilesSelected { get; set; }
     public DateTimeOffset? Completed { get; set; }
@@ -45,6 +49,12 @@ public class Torrent
     public Int32 Lifetime { get; set; }
 
     public String? Error { get; set; }
+
+    /// <summary>
+    ///     Direct downloads only: hoster links of the hosts not in use, one per line. The item moves to them when the debrid
+    ///     service rejects the current host.
+    /// </summary>
+    public String? DdlFallbackLinks { get; set; }
 
     [InverseProperty("Torrent")]
     public IList<Download> Downloads { get; set; } = [];

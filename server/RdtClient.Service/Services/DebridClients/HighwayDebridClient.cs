@@ -343,6 +343,7 @@ public class HighwayDebridClient(
                           .Select(file => new DownloadInfo
                           {
                               RestrictedLink = $"{LinkScheme}{torrent.RdId}/{service}/{file.Id}",
+                              ProviderPath = file.Path,
                               FileName = Path.GetFileName(file.Path)
                           })
                           .ToList();
@@ -367,6 +368,7 @@ public class HighwayDebridClient(
             return downloadableFiles.Select(file => new DownloadInfo
                                     {
                                         RestrictedLink = file.DownloadLink!,
+                                        ProviderPath = file.Path,
                                         FileName = Path.GetFileName(file.Path)
                                     })
                                     .ToList();
@@ -407,7 +409,8 @@ public class HighwayDebridClient(
             return null;
         }
 
-        var match = torrent.Files.FirstOrDefault(f => !String.IsNullOrWhiteSpace(f.Path) && f.Path.EndsWith(fileName, StringComparison.Ordinal));
+        // Use the same lookup as the download path, so a file name shared by several files resolves to the same file.
+        var match = DownloadHelper.FindTorrentFile(torrent, download, fileName);
         var relativePath = match?.Path ?? fileName;
 
         var serviceDir = torrent.RdHost?.Split('/', '\\').FirstOrDefault(segment => !String.IsNullOrWhiteSpace(segment))
@@ -531,7 +534,7 @@ public class HighwayDebridClient(
                 throw new($"The HIGHWAY token does not belong to a high-way.me account ({error}). {message}");
             }
 
-            throw new($"HIGHWAY request failed ({(Int32) response.StatusCode} {error}): {message ?? body}");
+            throw new($"HIGHWAY request failed ({(Int32)response.StatusCode} {error}): {message ?? body}");
         }
 
         if (String.IsNullOrWhiteSpace(body))

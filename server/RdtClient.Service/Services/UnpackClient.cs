@@ -18,6 +18,15 @@ public class UnpackClient(Download download, String destinationPath)
 
     public Int32 Progess { get; private set; }
 
+    private volatile ExtractionProgressTracker? _tracker;
+
+    /// <summary>
+    ///     Uncompressed size of the archive being extracted, 0 until it is opened.
+    /// </summary>
+    public Int64 BytesTotal => _tracker?.TotalBytes ?? 0;
+
+    public Int64 BytesDone => _tracker?.BytesDone ?? 0;
+
     public void Start()
     {
         Progess = 0;
@@ -75,9 +84,11 @@ public class UnpackClient(Download download, String destinationPath)
                 }
             }
 
+            List<String> parts;
+
             if (extractPathTemp != null)
             {
-                await Extract(filePath, extractPathTemp, cancellationToken);
+                parts = await Extract(filePath, extractPathTemp, cancellationToken);
 
                 await FileHelper.Delete(filePath);
 
@@ -97,9 +108,18 @@ public class UnpackClient(Download download, String destinationPath)
             }
             else
             {
-                await Extract(filePath, extractPath, cancellationToken);
+                parts = await Extract(filePath, extractPath, cancellationToken);
 
                 await FileHelper.Delete(filePath);
+            }
+
+            // A direct download's other volumes (.part2.rar...) are separate downloads nothing else deletes.
+            if (_torrent.Type == DownloadType.Ddl)
+            {
+                foreach (var part in parts)
+                {
+                    await FileHelper.Delete(part);
+                }
             }
 
             if (_torrent.ClientKind == Provider.TorBox)
@@ -145,7 +165,7 @@ public class UnpackClient(Download download, String destinationPath)
         cancellationToken.ThrowIfCancellationRequested();
     }
 
-    private async Task Extract(String filePath, String extractPath, CancellationToken cancellationToken)
+    private async Task<List<String>> Extract(String filePath, String extractPath, CancellationToken cancellationToken)
     {
         var parts = ArchiveFactory.GetFileParts(filePath).Select(m => new FileInfo(m)).ToList();
 
@@ -156,6 +176,7 @@ public class UnpackClient(Download download, String destinationPath)
         }
 
         var tracker = new ExtractionProgressTracker(totalBytes);
+        _tracker = tracker;
 
         tracker.Changed += percentage => Progess = percentage;
 
@@ -170,5 +191,7 @@ public class UnpackClient(Download download, String destinationPath)
         tracker.Complete();
 
         GC.Collect();
+
+        return parts.Select(m => m.FullName).ToList();
     }
 }

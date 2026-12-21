@@ -22,10 +22,13 @@ public interface ITorrentData
     Task UpdateRdId(Torrent torrent, String rdId);
     Task UpdateHash(Torrent torrent, String hash);
     Task Update(Torrent torrent);
+    Task UpdateLocalPathPlan(Guid torrentId, String plan);
+    Task UseLegacyLocalPaths(Guid torrentId);
     Task UpdateCategory(Guid torrentId, String? category);
     Task UpdateComplete(Guid torrentId, String? error, DateTimeOffset? datetime, Boolean retry);
     Task UpdateFilesSelected(Guid torrentId, DateTimeOffset datetime);
     Task UpdatePriority(Guid torrentId, Int32? priority);
+    Task UpdateDdlFallbackLinks(Guid torrentId, String? links);
     Task UpdateRetry(Guid torrentId, DateTimeOffset? dateTime, Int32 retryCount);
     Task UpdateError(Guid torrentId, String error);
 
@@ -34,6 +37,7 @@ public interface ITorrentData
     ///     with a single conditional UPDATE. Returns false and changes nothing if any guard no longer holds.
     /// </summary>
     Task<Boolean> TryMarkStalledFailed(Guid torrentId, String expectedRdId, String error, DateTimeOffset completed);
+    Task<Boolean> TryMarkMissingSubmissionFailed(Torrent expected, String error, DateTimeOffset completed);
     Task Delete(Guid torrentId);
 
     /// <summary>

@@ -81,7 +81,7 @@ public class ExecutableBlockingTests : IAsyncLifetime
         var realDownloads = new Downloads(new DownloadData(context));
         var torrents = new Torrents(Mock.Of<ILogger<Torrents>>(), data, realDownloads, null!, null!, null!, null!, null!, null!, null!, client.Object, null!, _settings, _runnerState);
 
-        var runner = new TorrentRunner(Mock.Of<ILogger<TorrentRunner>>(), torrents, realDownloads, new(null!, torrents), Mock.Of<IHttpClientFactory>(), new RateLimitCoordinator(), _settings, _runnerState);
+        var runner = new TorrentRunner(Mock.Of<ILogger<TorrentRunner>>(), torrents, realDownloads, new(null!, torrents, Mock.Of<IPremiumizeProgressTracker>()), Mock.Of<IHttpClientFactory>(), new RateLimitCoordinator(), _settings, _runnerState);
 
         return (runner, torrents, context);
     }

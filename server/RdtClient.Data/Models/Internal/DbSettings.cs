@@ -47,6 +47,14 @@ public class DbSettingsGeneral
     [Description("Maximum amount of downloads that get unpacked on your host at the same time. Set to 0 to disable unpacking.")]
     public Int32 UnpackLimit { get; set; } = 1;
 
+    [DisplayName("Downloads paused")]
+    [Description("When enabled, no new downloads to your host are started and active Bezzad downloads are stopped. Stopped Bezzad downloads continue from where they were when downloads are resumed. Downloads from other download clients that are already running are left to finish. Can also be switched with the pause button in the navbar.")]
+    public Boolean DownloadsPaused { get; set; } = false;
+
+    [DisplayName("Keep downloads paused after a restart")]
+    [Description("When enabled, downloads stay paused when RDT-Client restarts. When disabled, a restart resumes them.")]
+    public Boolean KeepDownloadsPausedAfterRestart { get; set; } = true;
+
     [DisplayName("Categories")]
     [Description("Expose these categories through the QBittorrent API. Define multiple categories by separating them with a comma.")]
     public String? Categories { get; set; } = null;
@@ -75,6 +83,14 @@ Supports the following parameters:
     [DisplayName("Copy added torrent files")]
     [Description("When a torrent file or magnet is added, create a copy in this directory.")]
     public String? CopyAddedTorrents { get; set; } = null;
+
+    [DisplayName("Direct download waiting webhook")]
+    [Description("Discord-compatible webhook URL called when a direct-download item is added and is waiting for its hoster links.")]
+    public String? DdlWaitingWebhook { get; set; } = null;
+
+    [DisplayName("Direct download host preference")]
+    [Description("Comma-separated hosts, most preferred first (e.g. nitroflare,rapidgator). When a post lists several mirrors, the host with the most parts is kept; this order breaks ties. Leave empty to use the DDL_HOST_PREFERENCE environment variable, or else rapidgator,nitroflare,ddownload,1fichier,katfile,fikper.")]
+    public String? DdlHostPreference { get; set; } = null;
 
     [DisplayName("Tracker enrichment list")]
     [Description("Optional. Specify the URL of a tracker list file to be appended to magnet links and torrent files.")]
@@ -116,9 +132,21 @@ public class DbSettingsDownloadClient
     [Description("Path where files are downloaded to on your host (i.e. D:\\Downloads). This path is used for *arr to find your downloads.")]
     public String MappedPath { get; set; } = @"C:\Downloads";
 
+    [DisplayName("Create subfolder for single-file downloads")]
+    [Description("When disabled, new single-file, non-archive torrents downloaded with Bezzad or Aria2c are saved directly in the category folder. Existing jobs, multi-file torrents, archives and other downloaders keep their layout. Filename collisions receive a unique suffix.")]
+    public Boolean CreateSubfolderForSingleFile { get; set; } = true;
+
+    [DisplayName("Strip indexer prefix from local paths")]
+    [Description("Remove the leading www.UIndex.org - prefix from local file and folder names for new non-archive torrents downloaded with Bezzad or Aria2c. Provider names and metadata are preserved. Existing jobs keep their layout.")]
+    public Boolean StripIndexerPrefix { get; set; } = false;
+
     [DisplayName("Download speed (in MB/s) (only used for the Bezzad Downloader)")]
-    [Description("Maximum download speed in MB/s, applied per concurrent download (not a global limit). The effective total ceiling is this value multiplied by the 'Maximum parallel downloads' setting. For example, 40 with 2 parallel downloads is roughly 80 MB/s total, and 40 with 4 parallel downloads is roughly 160 MB/s total, so overall throughput can appear to exceed the value set here. When set to 0 unlimited speed is used.")]
+    [Description("Maximum download speed in MB/s. By default this is applied per concurrent download (not a global limit), so the effective total ceiling is this value multiplied by the 'Maximum parallel downloads' setting: for example, 40 with 2 parallel downloads is roughly 80 MB/s total. Enable 'Share download speed across all downloads' below to make it a total limit instead. When set to 0 unlimited speed is used.")]
     public Int32 MaxSpeed { get; set; } = 0;
+
+    [DisplayName("Share download speed across all downloads (only used for the Bezzad Downloader)")]
+    [Description("When enabled, the download speed above is a total for all active downloads combined, split evenly between them and rebalanced as downloads start and finish. When disabled, each download gets the full speed above.")]
+    public Boolean MaxSpeedShared { get; set; } = false;
 
     [DisplayName("Download speed slider maximum (in MB/s) (only used for the Bezzad Downloader)")]
     [Description("Upper bound of the download speed slider shown on the Torrents page when the Bezzad Downloader is selected. Set this to roughly your line speed.")]
@@ -257,7 +285,7 @@ For HIGHWAY, log in to your HIGHWAY Center and create a token under ""Sitzungen"
     public Boolean PreferZippedDownloads { get; set; } = false;
 
     [DisplayName("Stalled NZB timeout (hours, TorBox only)")]
-    [Description("TorBox only. Checked hourly. A submitted NZB that TorBox keeps reporting as processing at 100%, inactive, finished and without downloadable content, with no local downloads, for this many hours is marked as failed so it stops occupying a provider slot. Provider jobs and files are not deleted. Jobs not yet sent to the provider are never affected. Default 6, minimum 1, 0 to disable.")]
+    [Description("TorBox only. Checked hourly. Marks idle submitted NZBs failed when TorBox keeps reporting processing at 100%, inactive, finished and without downloadable content for this many hours, or when complete uncached active and queued listings continuously omit their hash for at least this timeout or 6 hours, whichever is longer. Jobs not yet sent to the provider are never affected. The watchdog deletes nothing and schedules no retry; configured failed-job cleanup is unchanged. Default 6, minimum 1 for processing stalls, 0 to disable both paths.")]
     public Int32 StalledNzbTimeoutHours { get; set; } = 6;
 
     [DisplayName("Don't retry incomplete NZBs")]

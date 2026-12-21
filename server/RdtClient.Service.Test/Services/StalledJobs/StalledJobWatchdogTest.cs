@@ -12,7 +12,7 @@ using static RdtClient.Service.Test.Services.StalledJobs.Fixtures;
 namespace RdtClient.Service.Test.Services.StalledJobs;
 
 [Collection(RdtClient.Service.Test.Regression.StalledJobCollection.Name)]
-public class StalledJobWatchdogTest
+public partial class StalledJobWatchdogTest
 {
     private readonly ManualTimeProvider _clock = new(T0);
     private readonly RateLimitCoordinator _coordinator = new();

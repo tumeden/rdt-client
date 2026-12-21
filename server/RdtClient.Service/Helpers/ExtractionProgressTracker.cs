@@ -26,6 +26,22 @@ public class ExtractionProgressTracker(Int64 totalBytes) : IProgress<ProgressRep
         }
     }
 
+    public Int64 TotalBytes => totalBytes;
+
+    /// <summary>
+    ///     Bytes extracted so far, for callers that show sizes instead of a percentage.
+    /// </summary>
+    public Int64 BytesDone
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _percentage == 100 ? totalBytes : Math.Min(_completedBytes + _currentEntryBytes, totalBytes);
+            }
+        }
+    }
+
     public event Action<Int32>? Changed;
 
     public void Report(ProgressReport value)
@@ -49,7 +65,7 @@ public class ExtractionProgressTracker(Int64 totalBytes) : IProgress<ProgressRep
                 return;
             }
 
-            var percentage = (Int32) Math.Floor((_completedBytes + _currentEntryBytes) * 100.0 / totalBytes);
+            var percentage = (Int32)Math.Floor((_completedBytes + _currentEntryBytes) * 100.0 / totalBytes);
 
             percentage = Math.Clamp(percentage, 0, 100);
 

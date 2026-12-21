@@ -98,7 +98,7 @@ public class ProviderSyncFixesTests : IAsyncLifetime
         var data = new TorrentData(context);
         var downloads = new Downloads(new DownloadData(context));
         var torrents = new Torrents(Mock.Of<ILogger<Torrents>>(), data, downloads, null!, null!, null!, null!, null!, null!, null!, _torBox.Object, null!, _settings, _runnerState);
-        var runner = new TorrentRunner(Mock.Of<ILogger<TorrentRunner>>(), torrents, downloads, new(null!, torrents), Mock.Of<IHttpClientFactory>(), new RateLimitCoordinator(), _settings, _runnerState);
+        var runner = new TorrentRunner(Mock.Of<ILogger<TorrentRunner>>(), torrents, downloads, new(null!, torrents, Mock.Of<IPremiumizeProgressTracker>()), Mock.Of<IHttpClientFactory>(), new RateLimitCoordinator(), _settings, _runnerState);
 
         return (torrents, runner);
     }

@@ -25,7 +25,7 @@
 }
 <div class="table-container">
   @if (!isMobile) {
-    <table class="table is-fullwidth is-hoverable">
+    <table class="table is-fullwidth is-hoverable torrents-table">
       <thead>
         <tr>
           <th>
@@ -48,11 +48,16 @@
       </thead>
       <tbody>
         @for (torrent of sortedTorrents; track torrent.torrentId) {
-          <tr>
-            <td>
-              <input type="checkbox" (click)="toggleSelect(torrent.torrentId)" [checked]="isSelected(torrent.torrentId)" />
+          <tr (click)="openTorrent(torrent.torrentId)">
+            <td (click)="$event.stopPropagation()">
+              <input
+                type="checkbox"
+                (click)="toggleSelect(torrent.torrentId)"
+                [checked]="isSelected(torrent.torrentId)"
+              />
             </td>
-            <td (click)="openTorrent(torrent.torrentId)" class="break-all">
+            <td class="break-all">
+              <span class="tag is-light type-tag" [ngClass]="typeClass(torrent)">{{ typeLabel(torrent) }}</span>
               {{ torrent.rdName }}
             </td>
             <td>
@@ -65,10 +70,10 @@
               {{ torrent.rdSeeders }}
             </td>
             <td>
-              {{ (torrent.filesCount ?? torrent.files?.length ?? 0) | number }}
+              {{ torrent.filesCount ?? torrent.files?.length ?? 0 | number }}
             </td>
             <td>
-              {{ (torrent.downloadsCount ?? torrent.downloads?.length ?? 0) | number }}
+              {{ torrent.downloadsCount ?? torrent.downloads?.length ?? 0 | number }}
             </td>
             <td>
               {{ torrent.rdSize | filesize }}
@@ -97,6 +102,7 @@
           <div class="mobile-card-body" (click)="openTorrent(torrent.torrentId)">
             <p class="mobile-card-name">{{ torrent.rdName }}</p>
             <div class="tags mb-2">
+              <span class="tag is-light" [ngClass]="typeClass(torrent)">{{ typeLabel(torrent) }}</span>
               <span class="tag is-info is-light">{{ torrent.statusText ?? (torrent | status) }}</span>
               @if (torrent.category) {
                 <span class="tag is-light">{{ torrent.category }}</span>
@@ -108,10 +114,12 @@
               >
               <span class="mobile-card-detail"><span class="detail-label">Seeders</span> {{ torrent.rdSeeders }}</span>
               <span class="mobile-card-detail"
-                ><span class="detail-label">Files</span> {{ (torrent.filesCount ?? torrent.files?.length ?? 0) | number }}</span
+                ><span class="detail-label">Files</span>
+                {{ torrent.filesCount ?? torrent.files?.length ?? 0 | number }}</span
               >
               <span class="mobile-card-detail"
-                ><span class="detail-label">Downloads</span> {{ (torrent.downloadsCount ?? torrent.downloads?.length ?? 0) | number }}</span
+                ><span class="detail-label">Downloads</span>
+                {{ torrent.downloadsCount ?? torrent.downloads?.length ?? 0 | number }}</span
               >
             </div>
           </div>
