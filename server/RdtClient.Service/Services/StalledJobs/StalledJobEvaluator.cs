@@ -1,6 +1,7 @@
 using System.Globalization;
 using RdtClient.Data.Enums;
 using RdtClient.Data.Models.Data;
+using RdtClient.Service.Services.DebridClients;
 
 namespace RdtClient.Service.Services.StalledJobs;
 
@@ -77,6 +78,8 @@ public static class StalledJobEvaluator
     public static String Fingerprint(ProviderUsenetJob job)
     {
         return String.Join("|",
+                           job.Id?.ToString(CultureInfo.InvariantCulture) ?? "",
+                           job.Hash?.ToLowerInvariant() ?? "",
                            job.DownloadState?.ToLowerInvariant() ?? "",
                            job.Progress?.ToString("R", CultureInfo.InvariantCulture) ?? "",
                            job.DownloadFinished?.ToString() ?? "",
@@ -156,6 +159,14 @@ public static class StalledJobEvaluator
             {
                 ambiguous.Add(job.Hash);
             }
+            if (job.Id is > 0)
+            {
+                var reference = TorBoxUsenetIdentity.Active(job.Id.Value);
+                if (!byHash.TryAdd(reference, job))
+                {
+                    ambiguous.Add(reference);
+                }
+            }
         }
 
         var state = new StalledJobState
@@ -188,7 +199,7 @@ public static class StalledJobEvaluator
                 continue;
             }
 
-            // Match the local NZB RdId against the provider *hash*, never the numeric TorBox id.
+            // Namespaced numeric references match job IDs; legacy references still match only provider hashes.
             if (!byHash.TryGetValue(rdId, out var job))
             {
                 missing++;

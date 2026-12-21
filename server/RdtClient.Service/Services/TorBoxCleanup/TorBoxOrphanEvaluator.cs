@@ -1,4 +1,5 @@
 using RdtClient.Data.Models.Data;
+using RdtClient.Service.Services.DebridClients;
 
 namespace RdtClient.Service.Services.TorBoxCleanup;
 
@@ -29,6 +30,14 @@ public static class TorBoxOrphanEvaluator
             if (!String.IsNullOrWhiteSpace(t.RdId))
             {
                 known.Add(t.RdId.Trim());
+                if (TorBoxUsenetIdentity.TryGetId(t.RdId, out var id))
+                {
+                    known.Add($"{t.Type}:{id}");
+                }
+                if (TorBoxUsenetIdentity.GetQueuedHash(t.RdId) is { } hash)
+                {
+                    known.Add(hash);
+                }
             }
 
             if (!String.IsNullOrWhiteSpace(t.Hash))
@@ -43,7 +52,7 @@ public static class TorBoxOrphanEvaluator
     public static Boolean IsKnown(TorBoxJob job, HashSet<String> known)
     {
         return (!String.IsNullOrWhiteSpace(job.Hash) && known.Contains(job.Hash.Trim()))
-               || (job.Id != null && known.Contains(job.Id.Value.ToString()));
+               || (job.Id != null && (known.Contains(job.Id.Value.ToString()) || known.Contains($"{job.Type}:{job.Id.Value}")));
     }
 
     public static OrphanEvaluation Evaluate(DateTimeOffset now, TimeSpan minAge, IList<Torrent> local, IEnumerable<TorBoxJob?> snapshot, OrphanCleanupState previous)

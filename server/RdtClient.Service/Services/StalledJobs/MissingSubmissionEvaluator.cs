@@ -1,6 +1,7 @@
 using System.Text.Json;
 using RdtClient.Data.Enums;
 using RdtClient.Data.Models.Data;
+using RdtClient.Service.Services.DebridClients;
 
 namespace RdtClient.Service.Services.StalledJobs;
 
@@ -17,6 +18,9 @@ public static class MissingSubmissionEvaluator
         return torrent.Type == DownloadType.Nzb
                && torrent.ClientKind is null or Provider.TorBox
                && !String.IsNullOrWhiteSpace(torrent.RdId)
+               // Queue IDs cannot be correlated with active IDs. Absence detection remains
+               // legacy-hash-only until the provider exposes a stable queue-to-active identity.
+               && !TorBoxUsenetIdentity.IsReference(torrent.RdId)
                && torrent.RdStatus is TorrentStatus.Processing or TorrentStatus.Downloading
                && torrent.Completed == null
                && torrent.Error == null

@@ -158,8 +158,9 @@ public class ProviderSyncFixesTests : IAsyncLifetime
         _usenetApi.Setup(m => m.AddFileAsync(It.IsAny<Byte[]>(), It.IsAny<Int32>(), It.IsAny<String>(), It.IsAny<String?>(), It.IsAny<Boolean>(), It.IsAny<CancellationToken>()))
                   .ReturnsAsync(new Response<UsenetAddResult> { Data = new() { Hash = "synthetic0added0hash0000000000001" } });
 
-        _usenetApi.Setup(m => m.GetHashInfoAsync("synthetic0added0hash0000000000001", true, It.IsAny<Int32>(), It.IsAny<CancellationToken>()))
-                  .ReturnsAsync(infoRightAfterAdd!);
+        _usenetApi.Setup(m => m.GetCurrentAsync(true, It.IsAny<Int32>(), It.IsAny<CancellationToken>()))
+                  .ReturnsAsync(infoRightAfterAdd == null ? [] : [infoRightAfterAdd]);
+        _usenetApi.Setup(m => m.GetQueuedAsync(true, It.IsAny<CancellationToken>())).ReturnsAsync([]);
 
         await using var context = CreateContext();
         var (torrents, runner) = Create(context);
@@ -514,6 +515,90 @@ public class ProviderSyncFixesTests : IAsyncLifetime
         Assert.Empty(_deleted);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UpdateRdData_NzbLegacyHash_IsPreservedAndAmbiguityNeverDeletesOrImports(Boolean duplicate)
+    {
+        _settings.Current.Provider.AutoDelete = true;
+        _settings.Current.Provider.AutoImport = true;
+        var legacy = Job("legacy", "cached-provider-hash");
+        legacy.RdAdded = DateTimeOffset.UtcNow.AddDays(-1);
+        await Seed(legacy);
+        await using var context = CreateContext();
+        var (torrents, _) = Create(context);
+        _torBox.Protected().Setup<Task<IEnumerable<TorrentInfoResult>?>>("GetCurrentTorrents").ReturnsAsync([]);
+        _torBox.Protected().Setup<Task<IEnumerable<TorrentInfoResult>?>>("GetQueuedTorrents").ReturnsAsync([]);
+        var active = new List<UsenetInfoResult>
+        {
+            new() { Id = 42, Hash = "cached-provider-hash", Name = "provider-name", Progress = 0.25, DownloadState = "downloading", CreatedAt = DateTimeOffset.UtcNow }
+        };
+        if (duplicate)
+        {
+            active.Add(new() { Id = 43, Hash = "cached-provider-hash", Name = "same-name", DownloadState = "completed", CreatedAt = DateTimeOffset.UtcNow });
+        }
+        _torBox.Protected().Setup<Task<IEnumerable<UsenetInfoResult>?>>("GetCurrentUsenet").ReturnsAsync(active);
+        _torBox.Protected().Setup<Task<IEnumerable<UsenetInfoResult>?>>("GetQueuedUsenet").ReturnsAsync([]);
+        await torrents.UpdateRdData();
+        await using var verify = CreateContext();
+        var stored = Assert.Single(await verify.Torrents.AsNoTracking().ToListAsync());
+        Assert.Equal(legacy.TorrentId, stored.TorrentId);
+        Assert.Equal("cached-provider-hash", stored.RdId);
+        Assert.Equal(legacy.Hash, stored.Hash);
+        Assert.Equal(duplicate ? "legacy" : "provider-name", stored.RdName);
+        Assert.Empty(_deleted);
+    }
+
+    [Fact]
+    public async Task UpdateRdData_NumericAndLegacyRowsSharingHash_PreservesBothWithoutGuessing()
+    {
+        _settings.Current.Provider.AutoDelete = true;
+        var legacy = Job("legacy", "shared-provider-hash");
+        legacy.RdAdded = DateTimeOffset.UtcNow.AddDays(-1);
+        var numeric = Job("numeric", "torbox:usenet:42");
+        await Seed(legacy, numeric);
+        await using var context = CreateContext();
+        var (torrents, _) = Create(context);
+        _torBox.Protected().Setup<Task<IEnumerable<TorrentInfoResult>?>>("GetCurrentTorrents").ReturnsAsync([]);
+        _torBox.Protected().Setup<Task<IEnumerable<TorrentInfoResult>?>>("GetQueuedTorrents").ReturnsAsync([]);
+        _torBox.Protected().Setup<Task<IEnumerable<UsenetInfoResult>?>>("GetCurrentUsenet").ReturnsAsync([
+            new() { Id = 42, Hash = "shared-provider-hash", Name = "numeric-provider-name", Progress = 0.25, DownloadState = "downloading", CreatedAt = DateTimeOffset.UtcNow }
+        ]);
+        _torBox.Protected().Setup<Task<IEnumerable<UsenetInfoResult>?>>("GetQueuedUsenet").ReturnsAsync([]);
+        await torrents.UpdateRdData();
+        await using var verify = CreateContext();
+        var stored = await verify.Torrents.AsNoTracking().ToListAsync();
+        Assert.Equal(2, stored.Count);
+        Assert.Equal("shared-provider-hash", stored.Single(t => t.TorrentId == legacy.TorrentId).RdId);
+        Assert.Equal("legacy", stored.Single(t => t.TorrentId == legacy.TorrentId).RdName);
+        Assert.Equal(25, stored.Single(t => t.TorrentId == numeric.TorrentId).RdProgress);
+    }
+
+    [Fact]
+    public async Task UpdateRdData_NzbAndTorrentOverlappingIds_UpdatesOnlyTheirOwnJobs()
+    {
+        var nzb = Job("numeric", "torbox:usenet:42");
+        var other = Job("torrent", "42");
+        other.Type = DownloadType.Torrent;
+        await Seed(nzb, other);
+        await using var context = CreateContext();
+        var (torrents, _) = Create(context);
+        _torBox.Protected().Setup<Task<IEnumerable<TorrentInfoResult>?>>("GetCurrentTorrents").ReturnsAsync([
+            new() { Id = 42, Hash = "torrent-hash", Name = "torrent-provider-name", Progress = 0.75, DownloadState = "downloading", CreatedAt = DateTime.UtcNow }
+        ]);
+        _torBox.Protected().Setup<Task<IEnumerable<TorrentInfoResult>?>>("GetQueuedTorrents").ReturnsAsync([]);
+        _torBox.Protected().Setup<Task<IEnumerable<UsenetInfoResult>?>>("GetCurrentUsenet").ReturnsAsync([
+            new() { Id = 42, Hash = "cached-hash", Name = "nzb-provider-name", Progress = 0.25, DownloadState = "downloading", CreatedAt = DateTimeOffset.UtcNow }
+        ]);
+        _torBox.Protected().Setup<Task<IEnumerable<UsenetInfoResult>?>>("GetQueuedUsenet").ReturnsAsync([]);
+        await torrents.UpdateRdData();
+        await using var verify = CreateContext();
+        var stored = await verify.Torrents.AsNoTracking().ToListAsync();
+        Assert.Equal(25, stored.Single(t => t.TorrentId == nzb.TorrentId).RdProgress);
+        Assert.Equal(75, stored.Single(t => t.TorrentId == other.TorrentId).RdProgress);
+        Assert.Equal(nzb.Hash, stored.Single(t => t.TorrentId == nzb.TorrentId).Hash);
+    }
+
     // --- AutoDelete never acts on a job the provider has not listed yet ---
 
     [Theory]
@@ -591,12 +676,14 @@ public class TorBoxQueueRequestTest
     }
 
     [Fact]
-    public async Task Find_InTheJobList_DoesNotAskForTheQueue()
+    public async Task Find_LegacyNzbInTheJobList_AlsoChecksQueueForAmbiguity()
     {
-        var handler = new Handler(_ => """{"success":true,"data":[{"id":3,"hash":"mine"}]}""");
+        var handler = new Handler(r => r.RequestUri!.AbsolutePath.Contains("mylist")
+            ? """{"success":true,"data":[{"id":3,"hash":"mine"}]}"""
+            : """{"success":true,"data":[]}""");
 
         Assert.Equal(new TorBoxJobRef(DownloadType.Nzb, 3, false), await Create(handler).FindTrackedJob(Nzb("mine")));
-        Assert.Single(handler.Requests);
+        Assert.Equal(2, handler.Requests.Count);
     }
 
     [Fact]

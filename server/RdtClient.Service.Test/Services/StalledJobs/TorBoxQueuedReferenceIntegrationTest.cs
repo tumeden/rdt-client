@@ -35,7 +35,7 @@ public class TorBoxQueuedReferenceIntegrationTest
         var queuedTorrent = Assert.Single(providerJobs, m => m.Type == DownloadType.Torrent);
         var queuedNzb = Assert.Single(providerJobs, m => m.Type == DownloadType.Nzb);
         Assert.Equal(reference.ToLowerInvariant(), queuedTorrent.Id);
-        Assert.Equal(reference, queuedNzb.Id);
+        Assert.Equal(TorBoxUsenetIdentity.Queued(reference), queuedNzb.Id);
 
         var torrent = new Torrent { TorrentId = Guid.NewGuid(), Type = DownloadType.Torrent, RdId = queuedTorrent.Id };
         var nzb = new Torrent { TorrentId = Guid.NewGuid(), Type = DownloadType.Nzb, RdId = queuedNzb.Id, Hash = "different-local-nzb-hash" };
@@ -48,7 +48,7 @@ public class TorBoxQueuedReferenceIntegrationTest
         Assert.False(MissingSubmissionEvaluator.IsCandidate(nzb));
         Assert.NotNull(nzb.RdEnded);
         Assert.Equal(TorrentStatus.Processing, nzb.RdStatus);
-        Assert.Equal(reference, nzb.RdId);
+        Assert.Equal(TorBoxUsenetIdentity.Queued(reference), nzb.RdId);
         Assert.Equal("[]", nzb.RdFiles);
         client.Protected().Verify("ControlQueued", Times.Once(), 41, "start");
 

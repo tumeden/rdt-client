@@ -6,6 +6,7 @@ namespace RdtClient.Service.Services.StalledJobs;
 /// </summary>
 public sealed record ProviderUsenetJob
 {
+    public Int64? Id { get; init; }
     public String? Hash { get; init; }
     public String? DownloadState { get; init; }
     public Double? Progress { get; init; }

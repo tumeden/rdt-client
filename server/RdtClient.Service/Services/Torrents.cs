@@ -1641,10 +1641,56 @@ public class Torrents(
             var rdTorrents = await DebridClient.GetDownloads();
             var torrentsByRdId = CreateTorrentLookupByRdId(torrents);
             var providerTorrentsById = CreateProviderTorrentLookupById(rdTorrents);
+            if (settings.Current.Provider.Provider == Provider.TorBox)
+            {
+                // A provider hash still present (even ambiguously, or alongside numeric local rows)
+                // is never evidence for AutoDelete of a legacy row.
+                foreach (var local in torrents.Where(t => t.Type == DownloadType.Nzb && t.ClientKind is null or Provider.TorBox
+                    && !String.IsNullOrWhiteSpace(t.RdId) && !TorBoxUsenetIdentity.TryGetId(t.RdId, out _)))
+                {
+                    var hash = TorBoxUsenetIdentity.GetQueuedHash(local.RdId) ?? local.RdId;
+                    var present = rdTorrents.FirstOrDefault(r => r.Type == DownloadType.Nzb && String.Equals(r.Hash, hash, StringComparison.OrdinalIgnoreCase));
+                    if (present != null)
+                    {
+                        providerTorrentsById[local.RdId!] = present;
+                    }
+                }
+            }
 
             foreach (var rdTorrent in rdTorrents)
             {
                 torrentsByRdId.TryGetValue(rdTorrent.Id, out var torrent);
+                if (torrent != null && settings.Current.Provider.Provider == Provider.TorBox && torrent.Type != rdTorrent.Type)
+                {
+                    torrent = null;
+                }
+
+                // Existing NZBs keep their legacy provider hash reference. Only an unambiguous
+                // exact hash match may update them; the local NZB hash is unrelated.
+                if (torrent == null && settings.Current.Provider.Provider == Provider.TorBox && rdTorrent.Type == DownloadType.Nzb)
+                {
+                    var legacy = torrents.Where(t => t.Type == DownloadType.Nzb && t.ClientKind is null or Provider.TorBox
+                        && !String.IsNullOrWhiteSpace(t.RdId) && !String.IsNullOrWhiteSpace(rdTorrent.Hash)
+                        && !TorBoxUsenetIdentity.TryGetId(t.RdId, out _)
+                        && String.Equals(TorBoxUsenetIdentity.GetQueuedHash(t.RdId) ?? t.RdId, rdTorrent.Hash, StringComparison.OrdinalIgnoreCase)).ToList();
+                    if (legacy.Count > 0)
+                    {
+                        if (legacy.Count == 1 && rdTorrents.Count(r => r.Type == DownloadType.Nzb && String.Equals(r.Hash, rdTorrent.Hash, StringComparison.OrdinalIgnoreCase)) == 1)
+                        {
+                            torrent = legacy[0];
+                            providerTorrentsById[torrent.RdId!] = rdTorrent;
+                        }
+                        else
+                        {
+                            // Ambiguity is not evidence of absence and must not trigger auto-import/delete.
+                            foreach (var local in legacy)
+                            {
+                                providerTorrentsById[local.RdId!] = rdTorrent;
+                            }
+                            continue;
+                        }
+                    }
+                }
 
                 // TorBox migration from storing torrent hash in RdId to torrent ids.
                 if (torrent == null
@@ -1736,7 +1782,7 @@ public class Torrents(
                         continue;
                     }
 
-                    torrent = await torrentData.Add(rdTorrent.Id, rdTorrent.Hash, null, false, DownloadType.Torrent, settings.Current.DownloadClient.Client, newTorrent);
+                    torrent = await torrentData.Add(rdTorrent.Id, rdTorrent.Hash, null, false, settings.Current.Provider.Provider == Provider.TorBox ? rdTorrent.Type : DownloadType.Torrent, settings.Current.DownloadClient.Client, newTorrent);
                     torrentsByRdId[rdTorrent.Id] = torrent;
                     torrents.Add(torrent);
 
@@ -2219,7 +2265,7 @@ public class Torrents(
     /// </summary>
     private Boolean IsAwaitingTorBoxListing(Torrent torrent)
     {
-        if (settings.Current.Provider.Provider != Provider.TorBox || torrent.Type != DownloadType.Torrent || String.IsNullOrWhiteSpace(torrent.RdId))
+        if (settings.Current.Provider.Provider != Provider.TorBox || torrent.Type is not (DownloadType.Torrent or DownloadType.Nzb) || String.IsNullOrWhiteSpace(torrent.RdId))
         {
             return false;
         }

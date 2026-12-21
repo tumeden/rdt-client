@@ -804,6 +804,7 @@ public class FailedJobRemovalTests : IAsyncLifetime
             return list;
         });
 
+        torBox.Setup(m => m.GetQueuedListJson(DownloadType.Nzb)).ReturnsAsync("""{"success":true,"data":[]}""");
         torBox.Setup(m => m.DeleteProviderJob(It.IsAny<DownloadType>(), It.IsAny<Int64>())).Callback(() => _deleted.Add(1)).Returns(Task.CompletedTask);
 
         var torrents = new Torrents(Mock.Of<ILogger<Torrents>>(), new TorrentData(context), Mock.Of<IDownloads>(), null!, null!, null!, null!, null!, null!, null!, torBox.Object, null!, _settings, _runnerState);
@@ -849,6 +850,7 @@ public class FailedJobRemovalTests : IAsyncLifetime
             return list;
         });
 
+        torBox.Setup(m => m.GetQueuedListJson(DownloadType.Nzb)).ReturnsAsync("""{"success":true,"data":[]}""");
         torBox.Setup(m => m.DeleteProviderJob(It.IsAny<DownloadType>(), It.IsAny<Int64>())).Callback(() => _deleted.Add(1)).Returns(Task.CompletedTask);
 
         var torrents = new Torrents(Mock.Of<ILogger<Torrents>>(), new TorrentData(context), Mock.Of<IDownloads>(), null!, null!, null!, null!, null!, null!, null!, torBox.Object, null!, _settings, _runnerState);
@@ -995,7 +997,7 @@ public class FailedJobRemovalTests : IAsyncLifetime
 
         Assert.Equal(2, await CountExisting(jobs));
         Assert.True(_runnerState.FailedRemovals.NextAllowedAt > DateTimeOffset.UtcNow.AddMinutes(19));
-        Assert.Equal(1, _lists);
+        Assert.Equal(2, _lists); // legacy hash resolution checks active and queued lists once
         VerifyProviderDeletes(1);
     }
 
@@ -1011,7 +1013,7 @@ public class FailedJobRemovalTests : IAsyncLifetime
         await Tick(10);
 
         Assert.Equal(19, await CountExisting(jobs));
-        Assert.Equal(1, _lists);
+        Assert.Equal(2, _lists); // one removal attempt, with both lists checked for hash ambiguity
         VerifyProviderDeletes(1);
     }
 

@@ -114,6 +114,7 @@ public class TorBoxUsenetSnapshotSource(TorBoxDebridClient torBoxDebridClient) :
 
         return new()
         {
+            Id = element.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.Number && id.TryGetInt64(out var number) && number > 0 ? number : null,
             Hash = GetString(element, "hash"),
             DownloadState = GetString(element, "download_state"),
             Progress = GetDouble(element, "progress"),

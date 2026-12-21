@@ -48,14 +48,14 @@ public class TorBoxDebridClient(
 
         if (currentNzbs != null)
         {
-            results.AddRange(currentNzbs.Select(Map));
+            results.AddRange(currentNzbs.Select(m => Map(m)));
         }
 
         var queuedNzbs = await GetQueuedUsenet();
 
         if (queuedNzbs != null)
         {
-            results.AddRange(queuedNzbs.Select(Map));
+            results.AddRange(queuedNzbs.Select(m => Map(m, true)));
         }
 
         return results;
@@ -112,7 +112,7 @@ public class TorBoxDebridClient(
         {
             var result = await GetClient(DiConfig.TORBOX_CLIENT_SLOW).Usenet.AddLinkAsync(nzbLink, as_queued: asQueued);
 
-            return result.Data!.Hash!;
+            return GetAddedUsenetId(result.Data);
         });
     }
 
@@ -122,7 +122,7 @@ public class TorBoxDebridClient(
         {
             var result = await GetClient(DiConfig.TORBOX_CLIENT_SLOW).Usenet.AddFileAsync(bytes, name: name, as_queued: asQueued);
 
-            return result.Data!.Hash!;
+            return GetAddedUsenetId(result.Data);
         });
     }
 
@@ -177,7 +177,18 @@ public class TorBoxDebridClient(
         {
             if (torrent.Type == DownloadType.Nzb)
             {
-                await GetClient().Usenet.ControlAsync(torrent.RdId, "delete");
+                if (TorBoxUsenetIdentity.TryGetId(torrent.RdId, out var usenetId))
+                {
+                    await DeleteProviderJob(DownloadType.Nzb, usenetId);
+                }
+                else
+                {
+                    var job = await FindTrackedJob(torrent);
+                    if (job != null)
+                    {
+                        await DeleteJob(job);
+                    }
+                }
             }
             else if (Int32.TryParse(torrent.RdId, out var torrentId))
             {
@@ -360,7 +371,7 @@ public class TorBoxDebridClient(
 
     public async Task<IList<DownloadInfo>?> GetDownloadInfos(Torrent torrent)
     {
-        Int32? id;
+        Int64? id;
 
         if (torrent.Type == DownloadType.Nzb)
         {
@@ -369,9 +380,17 @@ public class TorBoxDebridClient(
                 return null;
             }
 
-            var usenets = await HandleErrors(() => GetClient().Usenet.GetCurrentAsync(true));
-            var usenet = usenets?.FirstOrDefault(m => m.Hash == torrent.RdId);
-            id = (Int32?)usenet?.Id;
+            if (TorBoxUsenetIdentity.TryGetId(torrent.RdId, out var usenetId))
+            {
+                id = usenetId;
+            }
+            else
+            {
+                var usenets = await HandleErrors(() => GetClient().Usenet.GetCurrentAsync(true));
+                var hash = TorBoxUsenetIdentity.GetQueuedHash(torrent.RdId) ?? torrent.RdId;
+                var matches = usenets?.Where(m => String.Equals(m.Hash, hash, StringComparison.OrdinalIgnoreCase)).ToList();
+                id = matches?.Count == 1 ? matches[0].Id : null;
+            }
         }
         else
         {
@@ -524,28 +543,51 @@ public class TorBoxDebridClient(
     {
         var active = FindIn(await (torrent.Type == DownloadType.Nzb ? GetUsenetMyListJson() : GetTorrentMyListJson()), torrent, true);
 
-        if (active != null)
+        // A legacy NZB hash can describe several provider jobs, including one in each list.
+        // Resolve both before deleting by hash; never arbitrarily choose the active one.
+        var hashTrackedUsenet = torrent.Type == DownloadType.Nzb && !TorBoxUsenetIdentity.TryGetId(torrent.RdId, out _);
+        if (active != null && !hashTrackedUsenet)
         {
             return new(torrent.Type, active.Value, false);
         }
 
         var queued = FindIn(await GetQueuedListJson(torrent.Type), torrent, false);
-
+        if (active != null && queued != null)
+        {
+            throw new InvalidOperationException("TorBox lists this Usenet hash in both active and queued jobs");
+        }
+        if (active != null)
+        {
+            return new(torrent.Type, active.Value, false);
+        }
         return queued == null ? null : new(torrent.Type, queued.Value, true);
     }
 
     private static Int64? FindIn(String json, Torrent torrent, Boolean matchNumericId)
     {
         var rdId = torrent.RdId?.Trim();
+        var numericUsenet = torrent.Type == DownloadType.Nzb && TorBoxUsenetIdentity.TryGetId(rdId, out _);
+        var queuedHash = torrent.Type == DownloadType.Nzb ? TorBoxUsenetIdentity.GetQueuedHash(rdId) : null;
+        if (numericUsenet && !matchNumericId)
+        {
+            // Active and queued IDs are unrelated; never infer a queue match from a number.
+            return null;
+        }
         var jobs = TorBoxCleanup.TorBoxMyListParser.Parse(json, torrent.Type) ?? throw new HttpRequestException("TorBox returned an unreadable job list");
+        if (torrent.Type == DownloadType.Nzb && !numericUsenet
+            && (jobs.Count >= 1000 || jobs.Any(m => m == null || String.IsNullOrWhiteSpace(m.Hash))))
+        {
+            throw new InvalidOperationException("TorBox job list cannot unambiguously resolve a Usenet hash");
+        }
 
-        // NZBs are tracked by the TorBox hash in RdId. Torrents by numeric job id (older ones by hash in RdId), and their
-        // local Hash is the info hash TorBox also reports. Queue ids are a different number space, so there only hashes count.
-        // (An NZB's local Hash is a hash of the NZB file, not TorBox's, so it is not used.)
+        // New NZBs use namespaced active job IDs; existing NZBs retain provider hash references.
+        // Torrent local Hash is the info hash, but an NZB local Hash is unrelated to TorBox's hash.
+        // Queue IDs are a separate number space, so queued jobs can only be correlated by provider hash.
         var torrentHash = torrent.Type == DownloadType.Torrent ? torrent.Hash?.Trim() : null;
 
         var matches = jobs.Where(m => m != null
-                                      && (String.Equals(m.Hash?.Trim(), rdId, StringComparison.OrdinalIgnoreCase)
+                                      && ((!numericUsenet && String.Equals(m.Hash?.Trim(), queuedHash ?? rdId, StringComparison.OrdinalIgnoreCase))
+                                          || (numericUsenet && TorBoxUsenetIdentity.Active(m.Id ?? 0) == rdId)
                                           || (!String.IsNullOrWhiteSpace(torrentHash) && String.Equals(m.Hash?.Trim(), torrentHash, StringComparison.OrdinalIgnoreCase))
                                           || (matchNumericId && torrent.Type == DownloadType.Torrent && m.Id?.ToString() == rdId)))
                           .ToList();
@@ -754,6 +796,17 @@ public class TorBoxDebridClient(
         }
     }
 
+    private static String GetAddedUsenetId(UsenetAddResult? result)
+    {
+        if (result?.UsenetDownloadId is > 0)
+        {
+            return TorBoxUsenetIdentity.Active(result.UsenetDownloadId.Value);
+        }
+        return !String.IsNullOrWhiteSpace(result?.Hash)
+            ? result.Hash
+            : throw new InvalidOperationException("TorBox API did not return a Usenet job ID or hash.");
+    }
+
     private static String? GetAddedTorrentId(TorrentAddResult? result)
     {
         return result?.TorrentId?.ToString() ?? result?.Hash?.ToLowerInvariant();
@@ -790,11 +843,11 @@ public class TorBoxDebridClient(
         };
     }
 
-    private DebridClientTorrent Map(UsenetInfoResult usenet)
+    private DebridClientTorrent Map(UsenetInfoResult usenet, Boolean queued = false)
     {
         return new()
         {
-            Id = usenet.Hash,
+            Id = queued ? TorBoxUsenetIdentity.Queued(usenet.Hash) : usenet.Id > 0 ? TorBoxUsenetIdentity.Active(usenet.Id) : usenet.Hash,
             Filename = usenet.Name,
             OriginalFilename = usenet.Name,
             Hash = usenet.Hash,
@@ -926,11 +979,19 @@ public class TorBoxDebridClient(
         {
             if (type == DownloadType.Nzb)
             {
-                var usenet = await GetClient().Usenet.GetHashInfoAsync(id, true);
-
-                if (usenet != null)
+                var numeric = TorBoxUsenetIdentity.TryGetId(id, out var usenetId);
+                var hash = TorBoxUsenetIdentity.GetQueuedHash(id) ?? id;
+                var current = await GetCurrentUsenet();
+                var matches = current?.Where(m => numeric ? m.Id == usenetId : String.Equals(m.Hash, hash, StringComparison.OrdinalIgnoreCase)).ToList();
+                if (numeric)
                 {
-                    return Map(usenet);
+                    return matches?.Count == 1 ? Map(matches[0]) : null;
+                }
+                var queued = await GetQueuedUsenet();
+                var queuedMatches = queued?.Where(m => String.Equals(m.Hash, hash, StringComparison.OrdinalIgnoreCase)).ToList();
+                if (matches != null && queuedMatches != null && matches.Count + queuedMatches.Count == 1)
+                {
+                    return matches.Count == 1 ? Map(matches[0]) : Map(queuedMatches[0], true);
                 }
             }
             else if (Int32.TryParse(id, out var torrentId))

@@ -78,6 +78,8 @@ public class ExecutableBlockingTests : IAsyncLifetime
         torBox.Setup(m => m.Usenet).Returns(_usenetApi.Object);
         client.Protected().Setup<ITorBoxNetClient>("GetClient", ItExpr.IsAny<String>()).Returns(torBox.Object);
 
+        _usenetApi.Setup(m => m.GetQueuedAsync(true, It.IsAny<CancellationToken>())).ReturnsAsync([]);
+
         var realDownloads = new Downloads(new DownloadData(context));
         var torrents = new Torrents(Mock.Of<ILogger<Torrents>>(), data, realDownloads, null!, null!, null!, null!, null!, null!, null!, client.Object, null!, _settings, _runnerState);
 
@@ -91,8 +93,8 @@ public class ExecutableBlockingTests : IAsyncLifetime
         _usenetApi.Setup(m => m.AddFileAsync(It.IsAny<Byte[]>(), It.IsAny<Int32>(), It.IsAny<String>(), It.IsAny<String?>(), It.IsAny<Boolean>(), It.IsAny<CancellationToken>()))
                   .ReturnsAsync(new Response<UsenetAddResult> { Data = new() { Hash = returnedHash } });
 
-        _usenetApi.Setup(m => m.GetHashInfoAsync(returnedHash, true, It.IsAny<Int32>(), It.IsAny<CancellationToken>()))
-                  .ReturnsAsync(new UsenetInfoResult { Hash = returnedHash, Name = "Synthetic", DownloadState = "downloading", CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow });
+        _usenetApi.Setup(m => m.GetCurrentAsync(true, It.IsAny<Int32>(), It.IsAny<CancellationToken>()))
+                  .ReturnsAsync([new UsenetInfoResult { Hash = returnedHash, Name = "Synthetic", DownloadState = "downloading", CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow }]);
     }
 
     private void VerifyNeverUploaded()

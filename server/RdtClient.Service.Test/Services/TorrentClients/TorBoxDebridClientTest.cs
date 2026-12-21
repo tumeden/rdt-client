@@ -243,11 +243,14 @@ public class TorBoxDebridClientTest
         torBoxClientMock.Setup(m => m.Usenet).Returns(usenetApiMock.Object);
         clientMock.Protected().Setup<ITorBoxNetClient>("GetClient", ItExpr.IsAny<String>()).Returns(torBoxClientMock.Object);
 
-        // Act
+        var job = new TorBoxJobRef(DownloadType.Nzb, 98765, false);
+        clientMock.Setup(m => m.FindTrackedJob(torrent)).ReturnsAsync(job);
+        clientMock.Setup(m => m.DeleteJob(job)).Returns(Task.CompletedTask);
+
         await clientMock.Object.Delete(torrent);
 
-        // Assert
-        usenetApiMock.Verify(m => m.ControlAsync("nzb-id", "delete", false, It.IsAny<CancellationToken>()), Times.Once);
+        clientMock.Verify(m => m.DeleteJob(job), Times.Once);
+        usenetApiMock.Verify(m => m.ControlAsync(It.IsAny<String>(), "delete", false, It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
