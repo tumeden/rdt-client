@@ -90,7 +90,7 @@ public class HighwayDebridClientTest
     public async Task AddTorrentMagnet_Throws_WhenNoIdReturned()
     {
         var clientMock = CreateClient();
-        clientMock.Protected().Setup<Task<Transfer?>>("PostTransfer", ItExpr.IsAny<HttpContent>()).ReturnsAsync((Transfer?) null);
+        clientMock.Protected().Setup<Task<Transfer?>>("PostTransfer", ItExpr.IsAny<HttpContent>()).ReturnsAsync((Transfer?)null);
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => clientMock.Object.AddTorrentMagnet("magnet:?xt=urn:btih:0123"));
     }
@@ -164,7 +164,7 @@ public class HighwayDebridClientTest
 
         clientMock.Protected()
                   .Setup<Task<Transfer?>>("GetTransfer", ItExpr.IsAny<String>(), ItExpr.IsAny<String>())
-                  .ReturnsAsync((Transfer?) null);
+                  .ReturnsAsync((Transfer?)null);
 
         var result = await clientMock.Object.UpdateData(torrent, null);
 
@@ -535,7 +535,7 @@ public class HighwayDebridClientTest
 
         clientMock.Protected()
                   .Setup<Task<Transfer?>>("GetTransfer", ItExpr.IsAny<String>(), ItExpr.IsAny<String>())
-                  .ReturnsAsync((Transfer?) null);
+                  .ReturnsAsync((Transfer?)null);
 
         var ex = await Assert.ThrowsAsync<Exception>(() => clientMock.Object.Unrestrict(torrent, "highway://4213/torrent/zip"));
         Assert.Contains("was not found", ex.Message);
@@ -613,6 +613,44 @@ public class HighwayDebridClientTest
         var path = HighwayDebridClient.GetSymlinkPath(torrent, download);
 
         Assert.Equal("TORRENT/Some.Release/Some.Release.mkv", path!.Replace('\\', '/'));
+    }
+
+    [Fact]
+    public void GetSymlinkPath_WhenSameFileNameInSeveralFolders_UsesFileIdFromLink()
+    {
+        // Audiobook packs reuse names like "Track 001.mp3" in every folder; the file id in the link tells them apart.
+        var torrent = new Torrent
+        {
+            Type = DownloadType.Torrent,
+            RdName = "Some.Audiobook",
+            RdHost = "TORRENT/Some.Audiobook",
+            RdFiles = JsonSerializer.Serialize(new List<DebridClientFile>
+            {
+                new()
+                {
+                    Id = 3,
+                    Path = "Some.Audiobook/Book 1/Track 001.mp3",
+                    Selected = true
+                },
+                new()
+                {
+                    Id = 7,
+                    Path = "Some.Audiobook/Book 2/Track 001.mp3",
+                    Selected = true
+                }
+            })
+        };
+
+        var download = new Download
+        {
+            Path = "highway://4213/torrent/7",
+            Link = "highway://4213/torrent/7",
+            FileName = "Track 001.mp3"
+        };
+
+        var path = HighwayDebridClient.GetSymlinkPath(torrent, download);
+
+        Assert.Equal("TORRENT/Some.Audiobook/Book 2/Track 001.mp3", path!.Replace('\\', '/'));
     }
 
     [Fact]
@@ -704,7 +742,7 @@ public class HighwayDebridClientTest
     public async Task GetUser_FallsBackToStub_WhenStatsUnavailable()
     {
         var clientMock = CreateClient();
-        clientMock.Protected().Setup<Task<Stats?>>("GetStats").ReturnsAsync((Stats?) null);
+        clientMock.Protected().Setup<Task<Stats?>>("GetStats").ReturnsAsync((Stats?)null);
 
         var user = await clientMock.Object.GetUser();
 

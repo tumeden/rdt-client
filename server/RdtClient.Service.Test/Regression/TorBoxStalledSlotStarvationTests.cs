@@ -150,7 +150,7 @@ public class TorBoxStalledSlotStarvationTests : IAsyncLifetime
         var runner = new TorrentRunner(Mock.Of<ILogger<TorrentRunner>>(),
                                        torrents,
                                        new(null!),
-                                       new(null!, torrents),
+                                       new(null!, torrents, Mock.Of<IPremiumizeProgressTracker>()),
                                        Mock.Of<IHttpClientFactory>(),
                                        new RateLimitCoordinator(),
                                        _settings,

@@ -1,3 +1,4 @@
+using System.IO.Abstractions;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
@@ -108,8 +109,8 @@ public class FailedJobRemovalTests : IAsyncLifetime
 
         var data = new TorrentData(context);
         var downloads = new Downloads(new DownloadData(context));
-        var torrents = new Torrents(Mock.Of<ILogger<Torrents>>(), data, downloads, null!, null!, null!, null!, null!, null!, null!, torBox.Object, null!, _settings, _runnerState);
-        var runner = new TorrentRunner(Mock.Of<ILogger<TorrentRunner>>(), torrents, downloads, new(null!, torrents), Mock.Of<IHttpClientFactory>(), new RateLimitCoordinator(), _settings, _runnerState);
+        var torrents = new Torrents(Mock.Of<ILogger<Torrents>>(), data, downloads, null!, new FileSystem(), null!, null!, null!, null!, null!, torBox.Object, null!, _settings, _runnerState);
+        var runner = new TorrentRunner(Mock.Of<ILogger<TorrentRunner>>(), torrents, downloads, new(null!, torrents, Mock.Of<IPremiumizeProgressTracker>()), Mock.Of<IHttpClientFactory>(), new RateLimitCoordinator(), _settings, _runnerState);
 
         var watchdog = new StalledJobWatchdog(Mock.Of<ILogger<StalledJobWatchdog>>(),
                                               data,
@@ -395,6 +396,179 @@ public class FailedJobRemovalTests : IAsyncLifetime
 
         Assert.False(await Exists(job));
         Assert.False(Directory.Exists(folder));
+    }
+
+    private (Torrent Job, Download Download, LocalPathPlan Plan, String File, String? Collision) ManagedJob(Int32 options, Boolean collision = false)
+    {
+        var job = Job("www.UIndex.org    -    partial", 31);
+        job.Type = DownloadType.Torrent;
+        job.RdId = null;
+        job.LocalPathOptions = options;
+        var download = FinishedDownload(job);
+        download.Torrent = job;
+        job.Downloads.Add(download);
+        job.RdFiles = JsonSerializer.Serialize(new[]
+        {
+            new RdtClient.Data.Models.DebridClient.DebridClientFile { Path = "synthetic.mkv", Bytes = 1, Selected = true }
+        });
+        String? occupied = null;
+
+        if (collision)
+        {
+            occupied = Path.Combine(DownloadRoot, "tv", "synthetic.mkv");
+            Directory.CreateDirectory(Path.GetDirectoryName(occupied)!);
+            File.WriteAllText(occupied, "another job");
+        }
+
+        var fs = new FileSystem();
+        var plan = LocalPathHelper.CreateOrExtendPlan(job, download, _settings.Current.DownloadClient, [], fs)!;
+        job.LocalPathPlan = LocalPathHelper.SerializePlan(plan);
+        LocalPathHelper.PrepareFile(plan, download.DownloadId, fs);
+        var file = LocalPathHelper.GetFilePath(plan, download.DownloadId);
+        File.WriteAllText(file, "owned");
+
+        return (job, download, plan, file, occupied);
+    }
+
+    [Theory]
+    [InlineData(1, false)] // flattened
+    [InlineData(2, false)] // stripped wrapper
+    [InlineData(3, true)] // collision-renamed flat file
+    public async Task ManagedFailedJob_UsesSavedPaths_AfterRootCategoryAndNameChange(Int32 options, Boolean collision)
+    {
+        var managed = ManagedJob(options, collision);
+        Assert.Equal(options == 2 ? "partial" : null, managed.Plan.Directory);
+        if (collision)
+        {
+            Assert.NotEqual(managed.Collision, managed.File);
+        }
+        File.WriteAllText(managed.File + ".aria2", "resume");
+        File.WriteAllText(managed.File + ".download", "partial");
+        var sibling = Path.Combine(managed.Plan.DownloadRoot, "unrelated.mkv");
+        File.WriteAllText(sibling, "unrelated");
+        managed.Job.Category = "movies";
+        managed.Job.RdName = "changed-name";
+        _settings.Current.DownloadClient.DownloadPath = Path.Combine(_directory, "changed-root");
+        var decoy = Path.Combine(_settings.Current.DownloadClient.DownloadPath, "movies", "changed-name", "synthetic.mkv");
+        Directory.CreateDirectory(Path.GetDirectoryName(decoy)!);
+        File.WriteAllText(decoy, "not owned");
+        await Seed(managed.Job);
+
+        Assert.True(await RemoveFailed(managed.Job));
+
+        Assert.False(await Exists(managed.Job));
+        foreach (var suffix in new[] { "", LocalPathHelper.OwnerSuffix, ".aria2", ".download" })
+        {
+            Assert.False(File.Exists(managed.File + suffix));
+        }
+        Assert.Equal("unrelated", File.ReadAllText(sibling));
+        Assert.Equal("not owned", File.ReadAllText(decoy));
+        if (managed.Collision != null)
+        {
+            Assert.Equal("another job", File.ReadAllText(managed.Collision));
+        }
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("foreign")]
+    [InlineData("tampered")]
+    public async Task ManagedFailedJob_WithoutValidOwnership_KeepsFileAndDatabase(String markerState)
+    {
+        // Match the legacy reconstruction too: without marker validation it could delete this file.
+        var managed = ManagedJob(2);
+        managed.Job.RdName = managed.Plan.Directory;
+        var marker = managed.File + LocalPathHelper.OwnerSuffix;
+        if (markerState == "missing")
+        {
+            File.Delete(marker);
+        }
+        else
+        {
+            File.WriteAllText(marker, markerState == "foreign" ? Guid.NewGuid().ToString("N") : "tampered");
+        }
+        await Seed(managed.Job);
+
+        await Assert.ThrowsAsync<IOException>(() => RemoveFailed(managed.Job));
+
+        Assert.True(await Exists(managed.Job));
+        Assert.Equal("owned", File.ReadAllText(managed.File));
+        await using var context = CreateContext();
+        Assert.Equal(managed.Job.LocalPathPlan, (await context.Torrents.SingleAsync()).LocalPathPlan);
+        Assert.Equal(managed.Download.DownloadId, (await context.Downloads.SingleAsync()).DownloadId);
+    }
+
+    [Theory]
+    [InlineData("file")]
+    [InlineData("marker")]
+    [InlineData("directory")]
+    [InlineData("partial")]
+    public async Task ManagedFailedJob_ReparsePath_KeepsDatabaseAndExternalFiles(String target)
+    {
+        var managed = ManagedJob(2);
+        var outside = Path.Combine(_directory, "outside");
+        Directory.CreateDirectory(outside);
+        var external = Path.Combine(outside, "external.mkv");
+        File.WriteAllText(external, "external");
+        String link;
+        if (target == "directory")
+        {
+            var directory = Path.GetDirectoryName(managed.File)!;
+            Directory.Move(directory, Path.Combine(outside, "saved"));
+            link = directory;
+            Directory.CreateSymbolicLink(link, outside);
+        }
+        else
+        {
+            link = managed.File + (target == "marker" ? LocalPathHelper.OwnerSuffix : target == "partial" ? ".download" : "");
+            File.Delete(link);
+            File.CreateSymbolicLink(link, external);
+        }
+        await Seed(managed.Job);
+
+        try
+        {
+            await Assert.ThrowsAsync<IOException>(() => RemoveFailed(managed.Job));
+            Assert.True(await Exists(managed.Job));
+            Assert.Equal("external", File.ReadAllText(external));
+        }
+        finally
+        {
+            if (target == "directory")
+            {
+                Directory.Delete(link);
+            }
+            else
+            {
+                File.Delete(link);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ManagedFailedJob_InvalidPlan_KeepsDatabaseAndFiles()
+    {
+        var managed = ManagedJob(2);
+        managed.Job.LocalPathPlan = "not-json";
+        await Seed(managed.Job);
+
+        await Assert.ThrowsAsync<JsonException>(() => RemoveFailed(managed.Job));
+
+        Assert.True(await Exists(managed.Job));
+        Assert.Equal("owned", File.ReadAllText(managed.File));
+    }
+
+    [Fact]
+    public async Task ManagedFailedJob_WithoutPlan_DoesNotFallBackToLegacyDeletion()
+    {
+        var job = Job("unplanned", 31);
+        job.LocalPathOptions = 3;
+        var folder = CreateFolder("unplanned");
+        await Seed(job, FinishedDownload(job));
+
+        Assert.True(await RemoveFailed(job));
+        Assert.False(await Exists(job));
+        Assert.Equal("x", File.ReadAllText(Path.Combine(folder, "synthetic.mkv")));
     }
 
     [Fact]

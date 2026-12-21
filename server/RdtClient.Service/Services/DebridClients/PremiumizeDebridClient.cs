@@ -12,8 +12,12 @@ using Torrent = RdtClient.Data.Models.Data.Torrent;
 
 namespace RdtClient.Service.Services.DebridClients;
 
-public class PremiumizeDebridClient(ILogger<PremiumizeDebridClient> logger, IHttpClientFactory httpClientFactory, IDownloadableFileFilter fileFilter, ISettings settings)
-    : IDebridClient
+public class PremiumizeDebridClient(
+    ILogger<PremiumizeDebridClient> logger,
+    IHttpClientFactory httpClientFactory,
+    IDownloadableFileFilter fileFilter,
+    ISettings settings,
+    IPremiumizeProgressTracker premiumizeProgressTracker) : IDebridClient
 {
     private const String TransferCreateUrl = "https://www.premiumize.me/api/transfer/create";
 
@@ -121,8 +125,19 @@ public class PremiumizeDebridClient(ILogger<PremiumizeDebridClient> logger, IHtt
                 "running" => TorrentStatus.Downloading,
                 "seeding" => TorrentStatus.Finished,
                 "finished" => TorrentStatus.Finished,
+                "error" => TorrentStatus.Error,
                 _ => TorrentStatus.Error
             };
+
+            if (torrent.RdStatus == TorrentStatus.Downloading)
+            {
+                premiumizeProgressTracker.Update(torrent.TorrentId, torrentClientTorrent.ProgressFraction);
+                torrent.RdSpeed = premiumizeProgressTracker.GetSpeedBytesPerSec(torrent.TorrentId) ?? 0;
+            }
+            else if (torrent.RdStatus is TorrentStatus.Finished or TorrentStatus.Error)
+            {
+                premiumizeProgressTracker.Remove(torrent.TorrentId);
+            }
         }
         catch (PremiumizeException ex)
         {
@@ -170,6 +185,7 @@ public class PremiumizeDebridClient(ILogger<PremiumizeDebridClient> logger, IHtt
             downloadInfos.Add(new()
             {
                 RestrictedLink = file.Link,
+                ProviderPath = file.Name,
                 FileName = file.Name
             });
         }
@@ -295,7 +311,7 @@ public class PremiumizeDebridClient(ILogger<PremiumizeDebridClient> logger, IHtt
 
                 if (!response.IsSuccessStatusCode)
                 {
-                    throw new($"Unable to add {description}: Premiumize returned {(Int32) response.StatusCode} {response.ReasonPhrase}. {responseBody}");
+                    throw new($"Unable to add {description}: Premiumize returned {(Int32)response.StatusCode} {response.ReasonPhrase}. {responseBody}");
                 }
 
                 var result = JsonConvert.DeserializeObject<RawTransferCreateResponse>(responseBody) ?? throw new($"Unable to add {description}: invalid Premiumize response");
@@ -369,7 +385,8 @@ public class PremiumizeDebridClient(ILogger<PremiumizeDebridClient> logger, IHtt
             OriginalBytes = 0,
             Host = null,
             Split = 0,
-            Progress = (Int64) ((transfer.Progress ?? 1.0) * 100.0),
+            Progress = (Int64)((transfer.Progress ?? 1.0) * 100.0),
+            ProgressFraction = transfer.Progress ?? 0.0,
             Status = transfer.Status,
             Message = transfer.Message,
             StatusCode = 0,
@@ -381,7 +398,7 @@ public class PremiumizeDebridClient(ILogger<PremiumizeDebridClient> logger, IHtt
             ],
             Ended = null,
             Speed = 0,
-            Seeders = 0
+            Seeders = null
         };
     }
 
@@ -393,7 +410,7 @@ public class PremiumizeDebridClient(ILogger<PremiumizeDebridClient> logger, IHtt
         return Map(result);
     }
 
-    private async Task<List<DownloadInfo>> GetAllDownloadInfos(Torrent torrent, String folderId)
+    private async Task<List<DownloadInfo>> GetAllDownloadInfos(Torrent torrent, String folderId, String parentPath = "")
     {
         if (String.IsNullOrWhiteSpace(folderId))
         {
@@ -434,6 +451,7 @@ public class PremiumizeDebridClient(ILogger<PremiumizeDebridClient> logger, IHtt
                 downloadInfos.Add(new()
                 {
                     RestrictedLink = item.Link,
+                    ProviderPath = String.IsNullOrEmpty(parentPath) ? item.Name : parentPath + "/" + item.Name,
                     FileName = item.Name
                 });
             }
@@ -446,7 +464,8 @@ public class PremiumizeDebridClient(ILogger<PremiumizeDebridClient> logger, IHtt
                 }
 
                 Log($"Found subfolder {item.Name} in {folder.Name} ({folderId}), searching subfolder for files", torrent);
-                var subDownloadLinks = await GetAllDownloadInfos(torrent, item.Id);
+                var subPath = String.IsNullOrEmpty(parentPath) ? item.Name : parentPath + "/" + item.Name;
+                var subDownloadLinks = await GetAllDownloadInfos(torrent, item.Id, subPath);
                 downloadInfos.AddRange(subDownloadLinks);
             }
             else

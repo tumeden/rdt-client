@@ -12,7 +12,7 @@ public class Sabnzbd(ILogger<Sabnzbd> logger, Torrents torrents, AppSettings app
     public virtual async Task<SabnzbdQueue> GetQueue()
     {
         var allTorrents = await torrents.Get();
-        var activeTorrents = allTorrents.Where(t => t.Type == DownloadType.Nzb && t.Completed == null).ToList();
+        var activeTorrents = allTorrents.Where(t => IsSabType(t.Type) && t.Completed == null).ToList();
 
         var queue = new SabnzbdQueue
         {
@@ -22,15 +22,29 @@ public class Sabnzbd(ILogger<Sabnzbd> logger, Torrents torrents, AppSettings app
                                       var rdProgress = Math.Clamp(t.RdProgress ?? 0.0, 0.0, 100.0) / 100.0;
                                       Double progress;
 
-                                      var dlStats = t.Downloads.Select(m => torrents.GetDownloadStats(m.DownloadId)).ToList();
+                                      // The runner only tracks running downloads; a finished one counts with its stored size,
+                                      // or progress would drop each time a part completes.
+                                      var dlStats = t.Downloads.Select(m =>
+                                                     {
+                                                         var stats = torrents.GetDownloadStats(m.DownloadId);
+
+                                                         return stats.BytesTotal == 0 && m.DownloadFinished != null && m.Size > 0
+                                                             ? (stats.Speed, BytesTotal: m.Size.Value, BytesDone: m.Size.Value)
+                                                             : stats;
+                                                     })
+                                                     .ToList();
 
                                       var dlBytesTotal = dlStats.Sum(m => m.BytesTotal);
                                       var dlBytesDone = dlStats.Sum(m => m.BytesDone);
 
                                       if (dlStats.Count > 0)
                                       {
-                                          var downloadProgress = dlBytesTotal > 0 ? Math.Clamp((Double) dlBytesDone / dlBytesTotal, 0.0, 1.0) : 0;
-                                          progress = (rdProgress + downloadProgress) / 2.0;
+                                          var downloadProgress = dlBytesTotal > 0 ? Math.Clamp((Double)dlBytesDone / dlBytesTotal, 0.0, 1.0) : 0;
+                                          progress = t.Type == DownloadType.Ddl ? downloadProgress : (rdProgress + downloadProgress) / 2.0;
+                                      }
+                                      else if (t.Type == DownloadType.Ddl)
+                                      {
+                                          progress = 0;
                                       }
                                       else
                                       {
@@ -43,12 +57,12 @@ public class Sabnzbd(ILogger<Sabnzbd> logger, Torrents torrents, AppSettings app
 
                                       if (progress is > 0 and < 1.0)
                                       {
-                                          var totalEstimatedTime = TimeSpan.FromTicks((Int64) (elapsed.Ticks / progress));
+                                          var totalEstimatedTime = TimeSpan.FromTicks((Int64)(elapsed.Ticks / progress));
                                           var remaining = totalEstimatedTime - elapsed;
 
                                           if (remaining.TotalSeconds > 0)
                                           {
-                                              timeLeft = $"{(Int32) remaining.TotalHours}:{remaining.Minutes:D2}:{remaining.Seconds:D2}";
+                                              timeLeft = $"{(Int32)remaining.TotalHours}:{remaining.Minutes:D2}:{remaining.Seconds:D2}";
                                           }
                                       }
 
@@ -57,7 +71,7 @@ public class Sabnzbd(ILogger<Sabnzbd> logger, Torrents torrents, AppSettings app
                                       var mbLeftBytes = dlBytesTotal > 0
                                           ? dlBytesTotal - dlBytesDone
                                           : t.RdSize.HasValue
-                                              ? (Int64) (t.RdSize.Value * (1.0 - rdProgress))
+                                              ? (Int64)(t.RdSize.Value * (1.0 - rdProgress))
                                               : 0;
 
                                       return new SabnzbdQueueSlot
@@ -70,22 +84,24 @@ public class Sabnzbd(ILogger<Sabnzbd> logger, Torrents torrents, AppSettings app
                                               : FileSizeHelper.FormatSize(t.RdSize),
                                           SizeLeft = dlBytesTotal > 0
                                               ? FileSizeHelper.FormatSize(dlBytesTotal - dlBytesDone)
-                                              : FileSizeHelper.FormatSize(t.RdSize.HasValue ? (Int64) (t.RdSize.Value * (1.0 - rdProgress)) : null),
+                                              : FileSizeHelper.FormatSize(t.RdSize.HasValue ? (Int64)(t.RdSize.Value * (1.0 - rdProgress)) : null),
                                           Mb = (mbBytes / 1048576.0).ToString("0.00"),
                                           MbLeft = (Math.Max(mbLeftBytes, 0) / 1048576.0).ToString("0.00"),
                                           Percentage = (progress * 100.0).ToString("0"),
 
-                                          Status = t.RdStatus switch
-                                          {
-                                              TorrentStatus.Queued => "Queued",
-                                              TorrentStatus.Processing => "Downloading",
-                                              TorrentStatus.WaitingForFileSelection => "Downloading",
-                                              TorrentStatus.Downloading => "Downloading",
-                                              TorrentStatus.Uploading => "Downloading",
-                                              TorrentStatus.Finished => "Completed",
-                                              TorrentStatus.Error => "Failed",
-                                              _ => "Downloading"
-                                          },
+                                          Status = t.Type == DownloadType.Ddl
+                                              ? (t.Downloads.Count == 0 ? "Queued" : "Downloading")
+                                              : t.RdStatus switch
+                                              {
+                                                  TorrentStatus.Queued => "Queued",
+                                                  TorrentStatus.Processing => "Downloading",
+                                                  TorrentStatus.WaitingForFileSelection => "Downloading",
+                                                  TorrentStatus.Downloading => "Downloading",
+                                                  TorrentStatus.Uploading => "Downloading",
+                                                  TorrentStatus.Finished => "Completed",
+                                                  TorrentStatus.Error => "Failed",
+                                                  _ => "Downloading"
+                                              },
                                           Category = t.Category ?? "*",
                                           Priority = "Normal",
                                           TimeLeft = timeLeft
@@ -103,7 +119,7 @@ public class Sabnzbd(ILogger<Sabnzbd> logger, Torrents torrents, AppSettings app
     public virtual async Task<SabnzbdHistory> GetHistory()
     {
         var allTorrents = await torrents.Get();
-        var completedTorrents = allTorrents.Where(t => t.Type == DownloadType.Nzb && t.Completed != null).ToList();
+        var completedTorrents = allTorrents.Where(t => IsSabType(t.Type) && t.Completed != null).ToList();
 
         var savePath = settings.DefaultSavePath;
 
@@ -125,7 +141,7 @@ public class Sabnzbd(ILogger<Sabnzbd> logger, Torrents torrents, AppSettings app
                                              path = Path.Combine(path, t.RdName);
                                          }
 
-                                         var historyBytesTotal = t.Downloads.Sum(d => d.BytesTotal);
+                                         var historyBytesTotal = t.Downloads.Sum(d => d.BytesTotal > 0 ? d.BytesTotal : d.Size ?? 0);
                                          var totalBytes = historyBytesTotal > 0 ? historyBytesTotal : t.RdSize ?? 0;
 
                                          return new SabnzbdHistorySlot
@@ -169,7 +185,11 @@ public class Sabnzbd(ILogger<Sabnzbd> logger, Torrents torrents, AppSettings app
             Priority = (priority ?? settings.Current.Integrations.Default.Priority) > 0 ? 1 : null
         };
 
-        var result = await torrents.AddNzbFileToDebridQueue(fileBytes, fileName, torrent);
+        var standIn = DirectDownloadHelper.ParseStandIn(fileBytes);
+
+        var result = standIn != null
+            ? await torrents.AddDdlToDebridQueue(standIn.PostUrl, standIn.Title, torrent)
+            : await torrents.AddNzbFileToDebridQueue(fileBytes, fileName, torrent);
 
         return result.Hash;
     }
@@ -206,7 +226,7 @@ public class Sabnzbd(ILogger<Sabnzbd> logger, Torrents torrents, AppSettings app
     {
         var torrent = await torrents.GetByHash(hash);
 
-        if (torrent == null || torrent.Type != DownloadType.Nzb)
+        if (torrent == null || !IsSabType(torrent.Type))
         {
             return;
         }
@@ -237,6 +257,11 @@ public class Sabnzbd(ILogger<Sabnzbd> logger, Torrents torrents, AppSettings app
 
                 break;
         }
+    }
+
+    private static Boolean IsSabType(DownloadType type)
+    {
+        return type is DownloadType.Nzb or DownloadType.Ddl;
     }
 
     public virtual List<String> GetCategories()
