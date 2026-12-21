@@ -138,6 +138,112 @@ public class TorrentDataStalledFailTests : IAsyncLifetime
         Assert.Null((await Load(id)).Completed);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MissingSubmission_NullOrPresentRdAdded_UsesSafeTerminalState(Boolean nullRdAdded)
+    {
+        var id = await SeedStalled(t =>
+        {
+            t.RdAdded = nullRdAdded ? null : t.RdAdded;
+            t.RdStatus = TorrentStatus.Processing;
+        });
+        var expected = await Load(id);
+        await using var context = CreateContext();
+        Assert.True(await new TorrentData(context).TryMarkMissingSubmissionFailed(expected, "missing synthetic", DateTimeOffset.UtcNow));
+        var failed = await Load(id);
+        Assert.NotNull(failed.Completed);
+        Assert.Equal("missing synthetic", failed.Error);
+        Assert.Equal(failed.TorrentRetryAttempts, failed.RetryCount);
+        Assert.Null(failed.Retry);
+        Assert.Equal(expected.RdAdded, failed.RdAdded);
+    }
+
+    [Theory]
+    [InlineData("[]", true)]
+    [InlineData("[ ]", false)]
+    [InlineData("[{}]", false)]
+    [InlineData("[null]", false)]
+    [InlineData("null", false)]
+    [InlineData("{}", false)]
+    [InlineData("malformed", false)]
+    public async Task MissingSubmission_AtomicFileGuard_AcceptsOnlyCanonicalEmptyList(String files, Boolean allowed)
+    {
+        var id = await SeedStalled(t => t.RdFiles = files);
+        var expected = await Load(id);
+        await using var context = CreateContext();
+        Assert.Equal(allowed, await new TorrentData(context).TryMarkMissingSubmissionFailed(expected, "missing synthetic", DateTimeOffset.UtcNow));
+        Assert.Equal(allowed, (await Load(id)).Completed != null);
+    }
+
+    [Theory]
+    [InlineData("[{}]")]
+    [InlineData("malformed")]
+    [InlineData(null)]
+    public async Task MissingSubmission_EmptyFileListChangedAfterRead_IsRejected(String? changedFiles)
+    {
+        var id = await SeedStalled(t => t.RdFiles = "[]");
+        var expected = await Load(id);
+        await using (var context = CreateContext())
+        {
+            (await context.Torrents.SingleAsync(t => t.TorrentId == id)).RdFiles = changedFiles;
+            await context.SaveChangesAsync();
+        }
+        await using var writer = CreateContext();
+        Assert.False(await new TorrentData(writer).TryMarkMissingSubmissionFailed(expected, "missing synthetic", DateTimeOffset.UtcNow));
+        Assert.Null((await Load(id)).Completed);
+    }
+
+    public static TheoryData<Action<Torrent>> MissingRaces => new()
+    {
+        t => t.RdId = "replaced",
+        t => t.RdStatus = TorrentStatus.Processing,
+        t => t.ClientKind = Provider.RealDebrid,
+        t => t.Type = DownloadType.Torrent,
+        t => t.Completed = DateTimeOffset.UtcNow,
+        t => t.Error = "other",
+        t => t.Retry = DateTimeOffset.UtcNow,
+        t => t.RdAdded = DateTimeOffset.UtcNow,
+        t => t.RdProgress = 99,
+        t => t.RdSpeed = 1,
+        t => t.RdEnded = DateTimeOffset.UtcNow,
+        t => t.FilesSelected = DateTimeOffset.UtcNow,
+        t => t.RdFiles = "[]",
+        t => t.RetryCount++
+    };
+
+    [Theory]
+    [MemberData(nameof(MissingRaces))]
+    public async Task MissingSubmission_ChangesAfterRead_AreRejectedAtomically(Action<Torrent> change)
+    {
+        var id = await SeedStalled(t => t.RdAdded = null);
+        var expected = await Load(id);
+        await using (var context = CreateContext())
+        {
+            change(await context.Torrents.SingleAsync(t => t.TorrentId == id));
+            await context.SaveChangesAsync();
+        }
+        var before = await Load(id);
+        await using var writer = CreateContext();
+        Assert.False(await new TorrentData(writer).TryMarkMissingSubmissionFailed(expected, "missing synthetic", DateTimeOffset.UtcNow));
+        var after = await Load(id);
+        Assert.Equal(before.Error, after.Error);
+        Assert.Equal(before.Completed, after.Completed);
+        Assert.Equal(before.RetryCount, after.RetryCount);
+    }
+
+    [Fact]
+    public async Task MissingSubmission_DownloadCreatedAfterRead_IsRejectedAtomically()
+    {
+        var id = await SeedStalled(t => t.RdAdded = null);
+        var expected = await Load(id);
+        await using var context = CreateContext();
+        context.Downloads.Add(new() { DownloadId = Guid.NewGuid(), TorrentId = id, Path = "synthetic.mkv", Added = DateTimeOffset.UtcNow });
+        await context.SaveChangesAsync();
+        Assert.False(await new TorrentData(context).TryMarkMissingSubmissionFailed(expected, "missing synthetic", DateTimeOffset.UtcNow));
+        Assert.Null((await Load(id)).Completed);
+    }
+
     [Fact]
     public async Task UnknownTorrent_ReturnsFalse()
     {

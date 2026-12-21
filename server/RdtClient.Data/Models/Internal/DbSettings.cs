@@ -257,7 +257,7 @@ For HIGHWAY, log in to your HIGHWAY Center and create a token under ""Sitzungen"
     public Boolean PreferZippedDownloads { get; set; } = false;
 
     [DisplayName("Stalled NZB timeout (hours, TorBox only)")]
-    [Description("TorBox only. Checked hourly. A submitted NZB that TorBox keeps reporting as processing at 100%, inactive, finished and without downloadable content, with no local downloads, for this many hours is marked as failed so it stops occupying a provider slot. Provider jobs and files are not deleted. Jobs not yet sent to the provider are never affected. Default 6, minimum 1, 0 to disable.")]
+    [Description("TorBox only. Checked hourly. Marks idle submitted NZBs failed when TorBox keeps reporting processing at 100%, inactive, finished and without downloadable content for this many hours, or when complete uncached active and queued listings continuously omit their hash for at least this timeout or 6 hours, whichever is longer. Jobs not yet sent to the provider are never affected. The watchdog deletes nothing and schedules no retry; configured failed-job cleanup is unchanged. Default 6, minimum 1 for processing stalls, 0 to disable both paths.")]
     public Int32 StalledNzbTimeoutHours { get; set; } = 6;
 
     [DisplayName("Don't retry incomplete NZBs")]

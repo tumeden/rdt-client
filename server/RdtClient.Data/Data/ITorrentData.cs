@@ -34,6 +34,7 @@ public interface ITorrentData
     ///     with a single conditional UPDATE. Returns false and changes nothing if any guard no longer holds.
     /// </summary>
     Task<Boolean> TryMarkStalledFailed(Guid torrentId, String expectedRdId, String error, DateTimeOffset completed);
+    Task<Boolean> TryMarkMissingSubmissionFailed(Torrent expected, String error, DateTimeOffset completed);
     Task Delete(Guid torrentId);
 
     /// <summary>
