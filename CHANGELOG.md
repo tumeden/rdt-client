@@ -6,6 +6,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Fixed
+- Release TorBox provider slots held by submitted NZBs absent from complete active and queued listings, after at least six hours of continuous watchdog observations; never expire unsubmitted local queue entries.
 - Resolve frontend runtime and build-tool dependency security advisories with compatible package updates.
 - Honor cancellation during archive extraction independently of displayed progress, including unknown archive totals.
 

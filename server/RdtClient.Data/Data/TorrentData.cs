@@ -258,6 +258,48 @@ public class TorrentData(DataContext dataContext, ILogger<TorrentData>? logger =
         return rows == 1;
     }
 
+    public async Task<Boolean> TryMarkMissingSubmissionFailed(Torrent expected, String error, DateTimeOffset completed)
+    {
+        if (String.IsNullOrWhiteSpace(expected.RdId)
+            || expected.RdStatus is not (TorrentStatus.Processing or TorrentStatus.Downloading)
+            || expected.ClientKind is not (null or Provider.TorBox))
+        {
+            return false;
+        }
+
+        // The same safe terminal state as processing-stall expiry. Unlike that path, RdAdded may be null.
+        // Compare the exact observed local provider fields as well as all terminal/activity guards in ONE UPDATE.
+        var rows = await dataContext.Torrents
+                                    .Where(m => m.TorrentId == expected.TorrentId
+                                                && m.RdId == expected.RdId
+                                                && m.ClientKind == expected.ClientKind
+                                                && m.RdStatus == expected.RdStatus
+                                                && m.RdStatusRaw == expected.RdStatusRaw
+                                                && m.RdAdded == expected.RdAdded
+                                                && m.RdProgress == expected.RdProgress
+                                                && m.RdSize == expected.RdSize
+                                                && m.RdName == expected.RdName
+                                                && m.RdHost == expected.RdHost
+                                                && m.RdSplit == expected.RdSplit
+                                                && m.RdSeeders == expected.RdSeeders
+                                                && m.RdSpeed == expected.RdSpeed
+                                                && (m.RdSpeed == null || m.RdSpeed <= 0)
+                                                && m.RdEnded == null
+                                                && m.FilesSelected == null
+                                                && m.RdFiles == expected.RdFiles
+                                                && (m.RdFiles == null || m.RdFiles.Trim() == "" || m.RdFiles == "[]")
+                                                && m.RetryCount == expected.RetryCount
+                                                && m.Type == DownloadType.Nzb
+                                                && m.Completed == null
+                                                && m.Error == null
+                                                && m.Retry == null
+                                                && !dataContext.Downloads.Any(d => d.TorrentId == expected.TorrentId))
+                                    .ExecuteUpdateAsync(s => s.SetProperty(m => m.Completed, completed)
+                                                              .SetProperty(m => m.Error, error)
+                                                              .SetProperty(m => m.RetryCount, m => m.TorrentRetryAttempts));
+        return rows == 1;
+    }
+
     public async Task UpdateFilesSelected(Guid torrentId, DateTimeOffset datetime)
     {
         var dbTorrent = await dataContext.Torrents.FirstOrDefaultAsync(m => m.TorrentId == torrentId);

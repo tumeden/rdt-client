@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using Microsoft.Extensions.Logging;
 using RdtClient.Data.Data;
 using RdtClient.Data.Enums;
@@ -45,6 +47,24 @@ public class StalledJobWatchdog(
 
         if (settings.Current.Provider.Provider != Provider.TorBox || threshold == null || String.IsNullOrWhiteSpace(settings.Current.Provider.ApiKey))
         {
+            // A disabled/non-TorBox interval breaks missing-submission continuity, even if re-enabled soon.
+            if (await RunLock.WaitAsync(0))
+            {
+                try
+                {
+                    var disabledState = stateStore.Load();
+                    if (disabledState.MissingObservations.Count > 0)
+                    {
+                        disabledState.MissingObservations.Clear();
+                        disabledState.MissingProviderContext = null;
+                        stateStore.Save(disabledState);
+                    }
+                }
+                finally
+                {
+                    RunLock.Release();
+                }
+            }
             return new(StalledJobRunOutcome.Disabled, []);
         }
 
@@ -65,10 +85,36 @@ public class StalledJobWatchdog(
         }
     }
 
+    private String MissingProviderContext()
+    {
+        // Store only a digest, never an API credential. Include enablement/timeout in continuity identity.
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{settings.Current.Provider.Provider}|{settings.Current.Provider.ApiKey}|{settings.Current.Provider.StalledNzbTimeoutHours}")));
+    }
+
     private async Task<StalledJobRunResult> RunLocked(TimeSpan threshold, Boolean force)
     {
         var now = timeProvider.GetUtcNow();
         var state = stateStore.Load();
+        // Do not persist credentials. An account/configuration change invalidates absence history.
+        var context = MissingProviderContext();
+        if (state.MissingProviderContext != context)
+        {
+            state.MissingObservations.Clear();
+            state.MissingProviderContext = context;
+            // Persist invalidation even when cadence/backoff prevents a provider request below.
+            stateStore.Save(state);
+        }
+
+        // Absence relies entirely on our own clock. Persist any observed rollback before cadence or
+        // backoff can return, so recovery/restart cannot revive pre-rollback missing history. BackoffUntil
+        // is a deadline, not an observation. Leave processing-stall history and its skew tolerance alone.
+        if (state.MissingObservations.Count > 0
+            && (state.LastRunAt > now || state.LastSnapshotAt > now
+                || state.MissingObservations.Values.Any(o => o.FirstObservedAt > now || o.LastObservedAt > now)))
+        {
+            state.MissingObservations.Clear();
+            stateStore.Save(state);
+        }
 
         // Hourly cadence, enforced from persisted state so restarts cannot cause bursts or catch-up runs.
         if (!force && state.LastRunAt is { } lastRun && lastRun <= now && now - lastRun < StalledJobEvaluator.EvaluationInterval - TimeSpan.FromMinutes(1))
@@ -97,10 +143,11 @@ public class StalledJobWatchdog(
 
         var localTorrents = await torrentData.Get();
 
-        if (!localTorrents.Any(StalledJobEvaluator.IsCandidate))
+        if (!localTorrents.Any(t => StalledJobEvaluator.IsCandidate(t) || MissingSubmissionEvaluator.IsCandidate(t)))
         {
             // Nothing submitted and idle at the provider: no provider request is needed at all.
             state.Observations.Clear();
+            state.MissingObservations.Clear();
             state.LastSnapshotAt = null;
             state.ConsecutiveFailures = 0;
             state.BackoffUntil = null;
@@ -114,6 +161,7 @@ public class StalledJobWatchdog(
         stateStore.Save(state);
 
         IReadOnlyList<ProviderUsenetJob?>? snapshot;
+        IReadOnlyList<ProviderUsenetJob?>? queued = null;
 
         try
         {
@@ -121,13 +169,7 @@ public class StalledJobWatchdog(
         }
         catch (RateLimitException ex)
         {
-            var wait = ex.RetryAfter > StalledJobEvaluator.EvaluationInterval ? ex.RetryAfter : StalledJobEvaluator.EvaluationInterval;
-            state.ConsecutiveFailures++;
-            state.BackoffUntil = now + wait;
-            stateStore.Save(state);
-
-            logger.LogWarning("Stall watchdog: TorBox rate limit (retry after {RetryAfter}); no jobs changed, next attempt after {BackoffUntil}", ex.RetryAfter, state.BackoffUntil);
-
+            RecordRateLimit(state, now, ex);
             return new(StalledJobRunOutcome.RateLimited, []);
         }
         catch (Exception ex)
@@ -144,10 +186,47 @@ public class StalledJobWatchdog(
             return new(StalledJobRunOutcome.ProviderError, []);
         }
 
+        var outcome = StalledJobRunOutcome.Evaluated;
+        if (MissingSubmissionEvaluator.IsComplete(snapshot)
+            && localTorrents.Any(t => MissingSubmissionEvaluator.IsCandidate(t) && !MissingSubmissionEvaluator.Contains(snapshot!, t.RdId!)))
+        {
+            // One shared request at most, only when active absence could matter. Queued failures invalidate
+            // missing evidence, but must not discard a successful active snapshot for processing-stall checks.
+            try
+            {
+                queued = await snapshotSource.GetQueuedSnapshot();
+                if (!MissingSubmissionEvaluator.IsComplete(queued))
+                {
+                    RecordProviderFailure(state, now, "incomplete/unreadable queued listing");
+                    outcome = StalledJobRunOutcome.ProviderError;
+                }
+            }
+            catch (RateLimitException ex)
+            {
+                RecordRateLimit(state, now, ex);
+                outcome = StalledJobRunOutcome.RateLimited;
+            }
+            catch (Exception ex)
+            {
+                RecordProviderFailure(state, now, ex.Message);
+                outcome = StalledJobRunOutcome.ProviderError;
+            }
+        }
+
         var evaluation = StalledJobEvaluator.Evaluate(now, threshold, localTorrents, snapshot, state);
         var newState = evaluation.State;
-        newState.ConsecutiveFailures = 0;
-        newState.BackoffUntil = null;
+        var missingDecisions = MissingSubmissionEvaluator.Evaluate(now, threshold, localTorrents, snapshot, queued, state, newState);
+        var combined = evaluation.ToFail.Concat(missingDecisions).OrderBy(d => d.Observation.FirstObservedAt).ToList();
+        var decisions = combined.Take(StalledJobEvaluator.MaxFailuresPerRun).ToList();
+        evaluation = evaluation with
+        {
+            Stats = evaluation.Stats with { Deferred = evaluation.Stats.Deferred + combined.Count - decisions.Count }
+        };
+        if (outcome == StalledJobRunOutcome.Evaluated)
+        {
+            newState.ConsecutiveFailures = 0;
+            newState.BackoffUntil = null;
+        }
 
         if (evaluation.Stats.ContinuityReset != null)
         {
@@ -166,14 +245,20 @@ public class StalledJobWatchdog(
 
         var failed = new List<Guid>();
 
-        foreach (var decision in evaluation.ToFail)
+        foreach (var decision in decisions)
         {
-            if (await TryMarkFailed(decision, now))
+            if (decision.IsMissing && MissingProviderContext() != context)
+            {
+                newState.MissingObservations.Clear();
+                continue;
+            }
+            if (await TryMarkFailed(decision, now, context))
             {
                 failed.Add(decision.TorrentId);
             }
 
             newState.Observations.Remove(decision.TorrentId.ToString());
+            newState.MissingObservations.Remove(decision.TorrentId.ToString());
         }
 
         if (evaluation.Stats.Deferred > 0)
@@ -185,27 +270,43 @@ public class StalledJobWatchdog(
 
         stateStore.Save(newState);
 
-        return new(StalledJobRunOutcome.Evaluated, failed, evaluation.Stats);
+        return new(outcome, failed, evaluation.Stats);
+    }
+
+    private void RecordRateLimit(StalledJobState state, DateTimeOffset now, RateLimitException ex)
+    {
+        var wait = ex.RetryAfter > StalledJobEvaluator.EvaluationInterval ? ex.RetryAfter : StalledJobEvaluator.EvaluationInterval;
+        state.ConsecutiveFailures++;
+        state.MissingObservations.Clear();
+        state.BackoffUntil = now + wait;
+        stateStore.Save(state);
+
+        logger.LogWarning("Stall watchdog: TorBox rate limit (retry after {RetryAfter}); missing-submission history cleared, next attempt after {BackoffUntil}", ex.RetryAfter, state.BackoffUntil);
     }
 
     private void RecordProviderFailure(StalledJobState state, DateTimeOffset now, String message)
     {
         state.ConsecutiveFailures++;
+        state.MissingObservations.Clear();
 
-        // 1h, 2h, 4h, 8h, capped at 12h. Observations are kept; continuity rules decide later whether they still count.
+        // 1h, 2h, 4h, 8h, capped at 12h. Processing-stall observations retain their existing continuity rules.
         var hours = Math.Min(12, Math.Pow(2, Math.Min(state.ConsecutiveFailures - 1, 4)));
         state.BackoffUntil = now + TimeSpan.FromHours(hours);
         stateStore.Save(state);
 
-        logger.LogWarning("Stall watchdog: TorBox snapshot failed ({Message}); no jobs changed, next attempt after {BackoffUntil}", message, state.BackoffUntil);
+        logger.LogWarning("Stall watchdog: TorBox snapshot failed ({Message}); missing-submission history cleared, next attempt after {BackoffUntil}", message, state.BackoffUntil);
     }
 
-    private async Task<Boolean> TryMarkFailed(StallDecision decision, DateTimeOffset now)
+    private async Task<Boolean> TryMarkFailed(StallDecision decision, DateTimeOffset now, String context)
     {
         // Re-read local state immediately before mutating (database only, no provider request).
         var current = await torrentData.GetById(decision.TorrentId);
 
-        if (current == null || !StalledJobEvaluator.IsCandidate(current) || current.RdId != decision.RdId)
+        if (current == null || current.RdId != decision.RdId
+            || (decision.IsMissing
+                ? MissingProviderContext() != context || !MissingSubmissionEvaluator.IsCandidate(current)
+                  || MissingSubmissionEvaluator.Fingerprint(current) != decision.Observation.Fingerprint
+                : !StalledJobEvaluator.IsCandidate(current)))
         {
             logger.LogInformation("Stall watchdog: skipped {TorrentId}, local state changed since evaluation", decision.TorrentId);
 
@@ -223,7 +324,10 @@ public class StalledJobWatchdog(
         // but written with one conditional UPDATE that re-applies every guard atomically. If a download, retry,
         // or status change landed after the read above, nothing is written. DeleteOnError is the owner's own removal policy:
         // it does not stop the job from being failed, and TorrentRunner applies it later as for any other error.
-        if (!await torrentData.TryMarkStalledFailed(current.TorrentId, decision.RdId, decision.Reason, now))
+        var marked = decision.IsMissing
+            ? await torrentData.TryMarkMissingSubmissionFailed(current, decision.Reason, now)
+            : await torrentData.TryMarkStalledFailed(current.TorrentId, decision.RdId, decision.Reason, now);
+        if (!marked)
         {
             logger.LogInformation("Stall watchdog: skipped {TorrentId}, local state changed before the failure write", decision.TorrentId);
 
